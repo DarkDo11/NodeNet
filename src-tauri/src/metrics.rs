@@ -170,7 +170,40 @@ pub struct ServerMetrics {
     pub is_online: bool,
 }
 
+static COLLECTION_CACHE: std::sync::OnceLock<
+    std::sync::Arc<crate::monitor::SharedRefresh<ServerMetrics>>,
+> = std::sync::OnceLock::new();
+fn collection_cache() -> &'static std::sync::Arc<crate::monitor::SharedRefresh<ServerMetrics>> {
+    COLLECTION_CACHE.get_or_init(|| {
+        crate::monitor::SharedRefresh::new(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+        )
+    })
+}
+fn collection_key(server: &ServerConfig) -> String {
+    serde_json::to_string(server).unwrap_or_else(|_| server.id.clone())
+}
+pub async fn recent_sample(server: &ServerConfig) -> Option<std::sync::Arc<ServerMetrics>> {
+    collection_cache().peek(&collection_key(server)).await
+}
+
 pub async fn collect(app: &AppHandle, server: &ServerConfig) -> Result<ServerMetrics> {
+    let app = app.clone();
+    let server = server.clone();
+    collection_cache()
+        .get(collection_key(&server), move || async move {
+            collect_uncached(&app, &server)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map(|value| (*value).clone())
+        .map_err(anyhow::Error::msg)
+}
+
+async fn collect_uncached(app: &AppHandle, server: &ServerConfig) -> Result<ServerMetrics> {
     let (output, ping_ms) = tokio::join!(
         ssh::execute(app, server, METRICS_SCRIPT),
         ssh::ping_ms(app, server)
@@ -182,7 +215,6 @@ pub async fn collect(app: &AppHandle, server: &ServerConfig) -> Result<ServerMet
     metrics.is_online = true;
     Ok(metrics)
 }
-
 
 fn parse_metrics(server_id: &str, output: &str) -> Result<ServerMetrics> {
     let mut values = HashMap::new();

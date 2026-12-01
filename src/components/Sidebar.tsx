@@ -11,10 +11,12 @@ import {
   SquareTerminal,
   Users,
 } from "lucide-react";
-import { useRef } from "react";
+import { memo, useRef } from "react";
 import { AnimatePresence, Reorder, motion } from "framer-motion";
 import CountryFlag from "./CountryFlag";
-import type { MetricPoint, PingResult, ServerConfig } from "../types";
+import { useServerStore } from "../stores/serverStore";
+import { useMetricsStore } from "../stores/metricsStore";
+import type { ServerConfig } from "../types";
 
 export type AppView =
   | "dashboard"
@@ -30,8 +32,6 @@ export type AppView =
 interface SidebarProps {
   servers: ServerConfig[];
   selectedServerId: string | null;
-  statusById: Record<string, PingResult>;
-  latestMetricsByServer: Record<string, MetricPoint | undefined>;
   activeView: AppView;
   onSelectServer: (serverId: string) => void;
   onReorderServers: (servers: ServerConfig[]) => void;
@@ -39,17 +39,17 @@ interface SidebarProps {
   onChangeView: (view: AppView) => void;
 }
 
-export default function Sidebar({
+function Sidebar({
   servers,
   selectedServerId,
-  statusById,
-  latestMetricsByServer,
   activeView,
   onSelectServer,
   onReorderServers,
   onReorderServersEnd,
   onChangeView,
 }: SidebarProps) {
+  const statusById = useServerStore((state) => state.statusById);
+  const metricsByServer = useMetricsStore((state) => state.metricsByServer);
   // A drag ends with a pointerup on the item, which the browser turns into a click;
   // swallow that click so dropping a server doesn't also select it.
   const suppressClickRef = useRef(false);
@@ -156,7 +156,7 @@ export default function Sidebar({
         <AnimatePresence initial={false}>
           {servers.map((server) => {
           const status = statusById[server.id]?.status ?? "unknown";
-          const latestMetrics = latestMetricsByServer[server.id];
+          const latestMetrics = metricsByServer[server.id];
           const cpuLoadPercent = latestMetrics?.cpuPercent ?? 0;
           const selected = selectedServerId === server.id;
 
@@ -222,3 +222,5 @@ export default function Sidebar({
     </aside>
   );
 }
+
+export default memo(Sidebar);

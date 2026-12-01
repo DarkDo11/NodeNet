@@ -1,3 +1,6 @@
+import { memo, useState } from "react";
+import Pagination from "./Pagination";
+import { formatDateTime } from "../lib/dateFormatters";
 import { RefreshCw } from "lucide-react";
 import type { AlertEvent } from "../types";
 
@@ -7,7 +10,12 @@ interface EventsLogProps {
   onRefresh: () => void;
 }
 
-export default function EventsLog({ events, error, onRefresh }: EventsLogProps) {
+const PAGE_SIZE = 50;
+
+function EventsLog({ events, error, onRefresh }: EventsLogProps) {
+  const [page, setPage] = useState(0);
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(events.length / PAGE_SIZE) - 1));
+  const visibleEvents = events.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
   return (
     <main className="content">
       <header className="dashboard-header">
@@ -32,6 +40,7 @@ export default function EventsLog({ events, error, onRefresh }: EventsLogProps) 
         </div>
       ) : null}
 
+      <Pagination page={currentPage} pageSize={PAGE_SIZE} total={events.length} label="events" onPage={setPage} />
       <section className="events-panel">
         <div className="events-table header">
           <span>Type</span>
@@ -39,11 +48,11 @@ export default function EventsLog({ events, error, onRefresh }: EventsLogProps) 
           <span>Time</span>
           <span>Message</span>
         </div>
-        {events.map((event) => (
+        {visibleEvents.map((event) => (
           <div key={event.id} className="events-table row">
             <span className={`status-label ${event.level}`}>{event.level}</span>
             <span>{event.serverName ?? event.serverId ?? "--"}</span>
-            <code>{new Date(event.timestamp).toLocaleString()}</code>
+            <code>{formatDateTime(event.timestamp)}</code>
             <span>{event.message}</span>
           </div>
         ))}
@@ -56,3 +65,5 @@ export default function EventsLog({ events, error, onRefresh }: EventsLogProps) 
     </main>
   );
 }
+
+export default memo(EventsLog);

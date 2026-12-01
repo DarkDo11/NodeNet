@@ -1,4 +1,4 @@
-use crate::{config::load_config, keychain, metrics, monitor, ssh, three_x_ui};
+use crate::{config::load_config, keychain, metrics, monitor, three_x_ui};
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, OsRng},
     Aes256Gcm, KeyInit, Nonce,
@@ -126,23 +126,14 @@ async fn poll_once(app: &AppHandle) -> Result<()> {
         return Ok(());
     }
 
-    let mut handles = Vec::with_capacity(config.servers.len());
-
-    for server in config.servers {
-        let app = app.clone();
-        handles.push(tauri::async_runtime::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(10), poll_server(&app, server)).await
-        }));
-    }
-
-    for handle in handles {
-        match handle.await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => {
-                let _ = app.emit("alert-error", format!("server alert poll failed: {error}"));
-            }
-            Ok(Err(_elapsed)) => {}
-            Err(error) => return Err(error.into()),
+    use futures::{stream, StreamExt};
+    let mut polls = stream::iter(config.servers.into_iter().map(|server| async move {
+        tokio::time::timeout(Duration::from_secs(22), poll_server(app, server)).await
+    }))
+    .buffer_unordered(6);
+    while let Some(result) = polls.next().await {
+        if let Ok(Err(error)) = result {
+            let _ = app.emit("alert-error", format!("server alert poll failed: {error}"));
         }
     }
 
@@ -150,34 +141,68 @@ async fn poll_once(app: &AppHandle) -> Result<()> {
 }
 
 async fn poll_server(app: &AppHandle, server: crate::config::ServerConfig) -> Result<()> {
-    let ping_result = ssh::ping(app, &server).await;
-
-    if ping_result.status == "offline" {
-        let should_emit = {
+    // Metrics collection already tests SSH reachability and measures latency.
+    // Its shared refresh also serves simultaneous UI metrics/status reads.
+    let sample = match metrics::collect(app, &server).await {
+        Ok(sample) => {
             let state = app.state::<AlertsState>();
-            let mut runtime = state.runtime.lock().await;
-            runtime.down_servers.insert(server.id.clone())
-        };
-
-        if should_emit {
-            push_event(
-                app,
-                "error",
-                "server_down",
-                Some(server.id.clone()),
-                Some(server.name.clone()),
-                format!("{} is unavailable: {}", server.name, ping_result.message),
-            )
-            .await?;
+            state.runtime.lock().await.down_servers.remove(&server.id);
+            // Keep monitoring history durable while foreground polling pauses.
+            let payload = serde_json::json!({server.id.clone(): [&sample]});
+            match crate::metrics_cache::access(move |cache| cache.append(payload)).await {
+                Ok((_, warnings)) => {
+                    for warning in warnings {
+                        let _ = app.emit("alert-error", warning);
+                    }
+                }
+                Err(error) => {
+                    let _ = app.emit(
+                        "alert-error",
+                        format!("metrics sample save failed: {error}"),
+                    );
+                }
+            }
+            sample
         }
-
-        return Ok(());
-    } else {
-        let state = app.state::<AlertsState>();
-        state.runtime.lock().await.down_servers.remove(&server.id);
-    }
-
-    if let Ok(sample) = metrics::collect(app, &server).await {
+        Err(error) => {
+            let should_emit = {
+                let state = app.state::<AlertsState>();
+                let mut runtime = state.runtime.lock().await;
+                runtime.down_servers.insert(server.id.clone())
+            };
+            if !should_emit {
+                let server_id = server.id.clone();
+                match crate::metrics_cache::access(move |cache| cache.append_offline(&server_id))
+                    .await
+                {
+                    Ok((_, warnings)) => {
+                        for warning in warnings {
+                            let _ = app.emit("alert-error", warning);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = app.emit(
+                            "alert-error",
+                            format!("offline sample save failed: {error}"),
+                        );
+                    }
+                }
+            }
+            if should_emit {
+                push_event(
+                    app,
+                    "error",
+                    "server_down",
+                    Some(server.id.clone()),
+                    Some(server.name.clone()),
+                    format!("{} is unavailable: {}", server.name, error),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    };
+    {
         let mut event_to_emit = None;
         {
             let state = app.state::<AlertsState>();
@@ -216,15 +241,11 @@ async fn poll_server(app: &AppHandle, server: crate::config::ServerConfig) -> Re
     }
 
     if server.panel_url.is_some() {
-        let Ok(inbounds) = three_x_ui::get_inbounds(app, &server).await else {
+        let Ok(inbounds) = three_x_ui::get_inbounds_with_clients(app, &server).await else {
             return Ok(());
         };
 
-        for inbound in inbounds {
-            let Ok(clients) = three_x_ui::get_clients(app, &server, inbound.id).await else {
-                continue;
-            };
-
+        for (inbound, clients) in inbounds {
             for client in clients {
                 let used = client.up.saturating_add(client.down);
                 let client_key = format!("{}:{}:{}", server.id, inbound.id, client.id);

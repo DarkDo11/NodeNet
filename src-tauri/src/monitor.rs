@@ -6,53 +6,217 @@ use crate::{
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::OnceLock,
-    time::Instant,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
+use std::{future::Future, panic::AssertUnwindSafe};
 use tauri::AppHandle;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
-struct CachedMonitorMetrics {
-    value: Value,
-    monitor_id: String,
-    fetched_at: Instant,
+type RefreshResult<T> = std::result::Result<Arc<T>, String>;
+struct RefreshEntry<T> {
+    cached: Option<(Arc<T>, Instant)>,
+    failed: Option<(String, Instant)>,
+    flight: Option<watch::Receiver<Option<RefreshResult<T>>>>,
 }
 
-static MONITOR_METRICS_CACHE: OnceLock<Mutex<Option<CachedMonitorMetrics>>> = OnceLock::new();
-
-const METRICS_CACHE_TTL_SECS: u64 = 5;
-
-fn monitor_metrics_cache() -> &'static Mutex<Option<CachedMonitorMetrics>> {
-    MONITOR_METRICS_CACHE.get_or_init(|| Mutex::new(None))
+/// One refresh per destination. The spawned owner outlives any timed-out
+/// caller, and publishes success/failure to every waiter without a lock over I/O.
+pub(crate) struct SharedRefresh<T> {
+    entries: Mutex<HashMap<String, RefreshEntry<T>>>,
+    ttl: Duration,
+    backoff: Duration,
+    timeout: Duration,
 }
-
-async fn fetch_cached_monitor_metrics(app: &AppHandle, monitor: &ServerConfig) -> Result<Value> {
-    let mut guard = monitor_metrics_cache().lock().await;
-
-    if let Some(cached) = guard.as_ref() {
-        if cached.monitor_id == monitor.id
-            && cached.fetched_at.elapsed().as_secs() < METRICS_CACHE_TTL_SECS
-        {
-            return Ok(cached.value.clone());
+impl<T: Send + Sync + 'static> SharedRefresh<T> {
+    pub(crate) fn new(ttl: Duration, backoff: Duration, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            ttl,
+            backoff,
+            timeout,
+        })
+    }
+    pub(crate) async fn peek(&self, key: &str) -> Option<Arc<T>> {
+        self.entries
+            .lock()
+            .await
+            .get(key)
+            .and_then(|entry| entry.cached.as_ref())
+            .filter(|(_, at)| at.elapsed() < self.ttl)
+            .map(|(value, _)| value.clone())
+    }
+    pub(crate) async fn get<F, Fut>(self: &Arc<Self>, key: String, fetch: F) -> RefreshResult<T>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = std::result::Result<T, String>> + Send + 'static,
+    {
+        let mut entries = self.entries.lock().await;
+        let entry = entries.entry(key.clone()).or_insert_with(|| RefreshEntry {
+            cached: None,
+            failed: None,
+            flight: None,
+        });
+        if let Some((value, at)) = &entry.cached {
+            if at.elapsed() < self.ttl {
+                return Ok(value.clone());
+            }
+        }
+        if let Some((error, at)) = &entry.failed {
+            if at.elapsed() < self.backoff {
+                return Err(error.clone());
+            }
+        }
+        let mut receiver = if let Some(receiver) = &entry.flight {
+            receiver.clone()
+        } else {
+            let (sender, receiver) = watch::channel(None);
+            entry.flight = Some(receiver.clone());
+            let cache = self.clone();
+            tokio::spawn(async move {
+                let outcome = AssertUnwindSafe(async {
+                    match tokio::time::timeout(cache.timeout, fetch()).await {
+                        Ok(Ok(value)) => Ok(Arc::new(value)),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("metrics refresh timed out".into()),
+                    }
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err("metrics refresh task failed".into()));
+                let mut entries = cache.entries.lock().await;
+                if let Some(entry) = entries.get_mut(&key) {
+                    match &outcome {
+                        Ok(value) => {
+                            entry.cached = Some((value.clone(), Instant::now()));
+                            entry.failed = None;
+                        }
+                        Err(error) => {
+                            entry.failed = Some((error.clone(), Instant::now()));
+                        }
+                    }
+                    entry.flight = None;
+                }
+                let _ = sender.send(Some(outcome));
+                drop(entries);
+                tokio::time::sleep(cache.ttl.max(cache.backoff)).await;
+                let mut entries = cache.entries.lock().await;
+                let expired = entries.get(&key).is_some_and(|entry| {
+                    entry.flight.is_none()
+                        && entry
+                            .cached
+                            .as_ref()
+                            .is_none_or(|(_, at)| at.elapsed() >= cache.ttl)
+                        && entry
+                            .failed
+                            .as_ref()
+                            .is_none_or(|(_, at)| at.elapsed() >= cache.backoff)
+                });
+                if expired {
+                    entries.remove(&key);
+                }
+            });
+            receiver
+        };
+        drop(entries);
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| "metrics refresh task stopped".to_string())?;
         }
     }
+}
 
-    let value = read_remote_json_compressed(app, monitor, REMOTE_METRICS_PATH).await?;
+static MONITOR_METRICS_CACHE: OnceLock<Arc<SharedRefresh<Value>>> = OnceLock::new();
+static MONITOR_DELTA_CACHE: OnceLock<Arc<SharedRefresh<Value>>> = OnceLock::new();
+fn monitor_key(server: &ServerConfig) -> String {
+    // The configuration fingerprint changes when the destination or credentials
+    // change, so an old endpoint's successful sample cannot mask a new failure.
+    serde_json::to_string(server).unwrap_or_else(|_| server.id.clone())
+}
 
-    *guard = Some(CachedMonitorMetrics {
-        value: value.clone(),
-        monitor_id: monitor.id.clone(),
-        fetched_at: Instant::now(),
+async fn fetch_cached_monitor_metrics(
+    app: &AppHandle,
+    monitor: &ServerConfig,
+) -> Result<Arc<Value>> {
+    let cache = MONITOR_METRICS_CACHE.get_or_init(|| {
+        SharedRefresh::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(20),
+        )
     });
+    let key = monitor_key(monitor);
+    let app = app.clone();
+    let monitor = monitor.clone();
+    cache
+        .get(key, move || async move {
+            // Status reads need only two points: the last sample and the prior
+            // online sample used for the existing single-failure warning behavior.
+            let command = latest_metrics_command("/var/lib/nodenet-monitor/metrics-cache.json");
+            let raw = ssh::execute_with_timeout(&app, &monitor, &command, 18)
+                .await
+                .map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                decode_compressed_json(&raw).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .await
+        .map_err(anyhow::Error::msg)
+}
 
-    Ok(value)
+fn latest_metrics_command(path: &str) -> String {
+    let path_json = serde_json::to_string(path).expect("serializing a path string");
+    r#"python3 - <<'_NN_LATEST_'
+import json, gzip, base64, sys
+try:
+    with open(__PATH__, encoding='utf-8') as handle:
+        cache = json.load(handle)
+except FileNotFoundError:
+    cache = {}
+latest = {sid: points[-2:] for sid, points in cache.items() if isinstance(points, list)}
+sys.stdout.write(base64.b64encode(gzip.compress(json.dumps(latest, separators=(',', ':')).encode(), compresslevel=1)).decode())
+_NN_LATEST_"#.replace("__PATH__", &path_json)
+}
+
+pub async fn fetch_shared_metrics_delta(
+    app: &AppHandle,
+    since: HashMap<String, i64>,
+) -> Result<Arc<Value>> {
+    let config = load_config()?;
+    let Some(monitor) = monitor_server(&config)? else {
+        return Ok(Arc::new(serde_json::json!({})));
+    };
+    let cache = MONITOR_DELTA_CACHE.get_or_init(|| {
+        SharedRefresh::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(METRICS_TRANSFER_TIMEOUT_SECS + 5),
+        )
+    });
+    let app = app.clone();
+    cache
+        .get(monitor_key(&monitor), move || async move {
+            fetch_metrics_delta(&app, &since)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 const MONITOR_DATA_DIR: &str = "/var/lib/nodenet-monitor";
@@ -62,7 +226,6 @@ const MONITOR_KEYS_DIR: &str = "/var/lib/nodenet-monitor/keys";
 const MONITOR_AGENT_PATH: &str = "/usr/local/bin/nodenet-monitor-agent";
 const MONITOR_SERVICE_PATH: &str = "/etc/systemd/system/nodenet-monitor.service";
 const MONITOR_TIMER_PATH: &str = "/etc/systemd/system/nodenet-monitor.timer";
-const REMOTE_METRICS_PATH: &str = "/var/lib/nodenet-monitor/metrics-cache.json";
 const REMOTE_EVENTS_PATH: &str = "/var/lib/nodenet-monitor/events.json";
 
 #[derive(Debug, Serialize)]
@@ -134,7 +297,7 @@ pub fn monitor_server(config: &AppConfig) -> Result<Option<ServerConfig>> {
     Ok(None)
 }
 
-pub async fn load_metrics_cache(app: &AppHandle) -> Result<Option<Value>> {
+async fn load_latest_cache(app: &AppHandle) -> Result<Option<Arc<Value>>> {
     let config = load_config()?;
     let Some(monitor) = monitor_server(&config)? else {
         return Ok(None);
@@ -145,7 +308,7 @@ pub async fn load_metrics_cache(app: &AppHandle) -> Result<Option<Value>> {
 }
 
 pub async fn latest_metrics(app: &AppHandle, server_id: &str) -> Result<Option<ServerMetrics>> {
-    let Some(cache) = load_metrics_cache(app).await? else {
+    let Some(cache) = load_latest_cache(app).await? else {
         return Ok(None);
     };
 
@@ -156,7 +319,7 @@ pub async fn ping_from_monitor(
     app: &AppHandle,
     server: &ServerConfig,
 ) -> Result<Option<ssh::PingResult>> {
-    let Some(cache) = load_metrics_cache(app).await? else {
+    let Some(cache) = load_latest_cache(app).await? else {
         return Ok(None);
     };
 
@@ -641,7 +804,9 @@ fn stable_latest_metric(history: &[Value]) -> Option<&Value> {
         return Some(latest);
     }
 
-    let previous = history.iter().rev().nth(1)?;
+    let Some(previous) = history.iter().rev().nth(1) else {
+        return Some(latest);
+    };
     if metric_is_online(previous) {
         return Some(previous);
     }
@@ -799,23 +964,6 @@ async fn read_remote_file(
 /// margin over `SSH_COMMAND_TIMEOUT_SECS` so a slow link doesn't turn into an
 /// empty history on the client.
 const METRICS_TRANSFER_TIMEOUT_SECS: u64 = 180;
-
-/// Read a (potentially huge) remote JSON file as `gzip | base64` and decode it
-/// locally. Unlike `read_remote_file`, a transfer or parse failure is an error —
-/// callers must never mistake a broken download for "the monitor has no data".
-async fn read_remote_json_compressed(
-    app: &AppHandle,
-    monitor: &ServerConfig,
-    remote_path: &str,
-) -> Result<Value> {
-    let command = format!(
-        "if [ -f {path} ]; then gzip -1 -c {path} | base64 | tr -d '\\n'; else printf %s e30=; fi",
-        path = shell_single_quote(remote_path),
-    );
-    let raw = ssh::execute_with_timeout(app, monitor, &command, METRICS_TRANSFER_TIMEOUT_SECS)
-        .await?;
-    decode_compressed_json(&raw)
-}
 
 /// Decode `base64(gzip(json))` (or plain base64 JSON, e.g. `e30=` for `{}`).
 pub(crate) fn decode_compressed_json(raw: &str) -> Result<Value> {
@@ -1229,9 +1377,9 @@ pub async fn fetch_metrics_delta(app: &AppHandle, since: &HashMap<String, i64>) 
     let since_json = serde_json::to_string(since)?;
     let since_b64 = STANDARD.encode(since_json.as_bytes());
     let command = delta_command(&since_b64);
-    let raw = ssh::execute_with_timeout(app, &monitor, &command, METRICS_TRANSFER_TIMEOUT_SECS)
-        .await?;
-    decode_compressed_json(&raw)
+    let raw =
+        ssh::execute_with_timeout(app, &monitor, &command, METRICS_TRANSFER_TIMEOUT_SECS).await?;
+    tokio::task::spawn_blocking(move || decode_compressed_json(&raw)).await?
 }
 
 fn delta_command(since_b64: &str) -> String {
@@ -1278,6 +1426,135 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
+    fn status_projection_transfers_only_two_latest_samples() {
+        let path = std::env::temp_dir().join(format!(
+            "nodenet-monitor-projection-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let points: Vec<Value> = (0..1000)
+            .map(|index| serde_json::json!({"timestamp":index,"isOnline":index<999}))
+            .collect();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"a":points,"invalid":null})).unwrap(),
+        )
+        .unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &latest_metrics_command(path.to_str().unwrap())])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(output.status.success());
+        let projected =
+            decode_compressed_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(projected["a"].as_array().unwrap().len(), 2);
+        assert_eq!(projected["a"][0]["timestamp"], 998);
+        assert!(projected.get("invalid").is_none());
+        assert_eq!(
+            stable_latest_metric(projected["a"].as_array().unwrap()).unwrap()["timestamp"],
+            998
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_shares_snapshot_and_failure_then_allows_reconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = SharedRefresh::new(
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get("a".into(), move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Err::<Value, _>("unreachable".into())
+                    })
+                    .await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap_err(), "unreachable");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache
+            .get("a".into(), || async { Ok(serde_json::json!({})) })
+            .await
+            .is_err());
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let first = cache
+            .get("a".into(), || async {
+                Ok(serde_json::json!({"a":[{"timestamp":1}]}))
+            })
+            .await
+            .unwrap();
+        let second = cache
+            .get("a".into(), || async {
+                panic!("fresh cached value should be shared")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn unrelated_refresh_continues_and_cancelled_waiter_does_not_cancel_owner() {
+        let cache = SharedRefresh::new(
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            Duration::from_millis(100),
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let wait_started = started.notified();
+        let worker = {
+            let cache = cache.clone();
+            let started = started.clone();
+            tokio::spawn(async move {
+                cache
+                    .get("slow".into(), move || async move {
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        Ok(1)
+                    })
+                    .await
+            })
+        };
+        wait_started.await;
+        worker.abort();
+        assert_eq!(
+            *tokio::time::timeout(
+                Duration::from_millis(50),
+                cache.get("other".into(), || async { Ok(2) })
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            2
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            *cache.get("slow".into(), || async { Ok(3) }).await.unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn lone_offline_sample_remains_visible() {
+        let history =
+            vec![serde_json::json!({"isOnline": false, "timestamp": "2026-12-01T00:00:00Z"})];
+        assert!(
+            stable_latest_metric(&history).is_some(),
+            "an offline-only history must not disappear"
+        );
+    }
+
+    #[test]
     fn agent_embeds_shared_metrics_script() {
         let script = agent_script();
         assert!(!script.contains("__METRICS_SCRIPT__"));
@@ -1289,8 +1566,7 @@ mod tests {
     #[test]
     fn decodes_gzipped_base64_json() {
         let json = r#"{"a":[{"timestamp":"2026-09-13T00:00:00Z"}]}"#;
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(json.as_bytes()).unwrap();
         let gz = encoder.finish().unwrap();
         // GNU base64 wraps at 76 columns; the decoder must tolerate newlines.

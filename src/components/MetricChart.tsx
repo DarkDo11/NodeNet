@@ -1,3 +1,5 @@
+import { memo } from "react";
+import { formatChartTick, formatDateTime } from "../lib/dateFormatters";
 import {
   Area,
   CartesianGrid,
@@ -41,38 +43,6 @@ interface ChartTooltipProps {
   unitFormatter: (value: number) => string;
 }
 
-const formatTick = (timestamp: number, range: MetricsRange) => {
-  const date = new Date(timestamp);
-
-  if (range === "1d") {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  }
-
-  if (range === "1w") {
-    return date.toLocaleString([], { day: "2-digit", month: "short", hour: "2-digit" });
-  }
-
-  if (range === "1m") {
-    return date.toLocaleDateString([], { day: "2-digit", month: "short" });
-  }
-
-  if (range === "1y") {
-    return date.toLocaleDateString([], { month: "short", year: "numeric" });
-  }
-
-  return date.toLocaleDateString([], { month: "short", year: "numeric" });
-};
-
-const formatTooltipDate = (timestamp: number) =>
-  new Date(timestamp).toLocaleString([], {
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-
 function ChartTooltip({ active, label, payload, unitFormatter }: ChartTooltipProps) {
   if (!active || typeof label !== "number" || !payload?.length) return null;
 
@@ -81,7 +51,7 @@ function ChartTooltip({ active, label, payload, unitFormatter }: ChartTooltipPro
 
   return (
     <div className="chart-tooltip">
-      <strong>{formatTooltipDate(label)}</strong>
+      <strong>{formatDateTime(label)}</strong>
       {values.map((item) => (
         <span key={item.name} style={{ color: item.color }}>
           {item.name}: {unitFormatter(Number(item.value))}
@@ -94,7 +64,7 @@ function ChartTooltip({ active, label, payload, unitFormatter }: ChartTooltipPro
 const gradientId = (title: string, key: string) =>
   `${title}-${key}`.replace(/[^a-zA-Z0-9_-]/g, "-");
 
-export default function MetricChart({
+function MetricChart({
   title,
   data,
   range,
@@ -136,7 +106,7 @@ export default function MetricChart({
                 dataKey="timestamp"
                 type="number"
                 domain={["dataMin", "dataMax"]}
-                tickFormatter={(value) => formatTick(Number(value), range)}
+                tickFormatter={(value) => formatChartTick(Number(value), range)}
                 tick={{ fill: "#8d94a3", fontSize: 11 }}
                 axisLine={false}
                 tickLine={false}
@@ -191,3 +161,5 @@ export default function MetricChart({
     </section>
   );
 }
+
+export default memo(MetricChart);

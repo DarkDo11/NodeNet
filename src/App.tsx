@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import Clients from "./components/Clients";
 import ConfirmModal from "./components/ConfirmModal";
-import Dashboard from "./components/Dashboard";
+import DashboardView from "./components/DashboardView";
+import { useShallow } from "zustand/react/shallow";
+import { useAppVisibility } from "./lib/useAppVisibility";
+import { useSerialPoll } from "./lib/useSerialPoll";
 import EventsLog from "./components/EventsLog";
 import Inbounds from "./components/Inbounds";
 import LogsView from "./components/LogsView";
@@ -21,7 +24,11 @@ import { useEventsStore } from "./stores/eventsStore";
 import { useMetricsStore } from "./stores/metricsStore";
 import { useServerStore } from "./stores/serverStore";
 import { useThreeXStore } from "./stores/threeXStore";
-import type { AppTheme, MetricPoint, ServerConfig, ThreeXClient } from "./types";
+import type { AlertEvent, AppTheme, ServerConfig, ThreeXClient, ThreeXInbound } from "./types";
+
+const EMPTY_INBOUNDS: ThreeXInbound[] = [];
+const EMPTY_CLIENTS: ThreeXClient[] = [];
+const EMPTY_EVENTS: AlertEvent[] = [];
 
 const WINDOW_DRAG_SELECTOR = "[data-window-drag], [data-tauri-drag-region]";
 const NO_WINDOW_DRAG_SELECTOR =
@@ -37,16 +44,15 @@ const shouldStartWindowDrag = (event: PointerEvent) => {
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>("dashboard");
   const [onboardingSetupServerId, setOnboardingSetupServerId] = useState<string | null>(null);
+  const visible = useAppVisibility();
   const {
     servers,
     bastions,
     monitorServerId,
     monitorBastionId,
     selectedServerId,
-    statusById,
     configPollIntervalSec,
     theme,
-    isLoading: isLoadingServers,
     loadServers,
     selectServer,
     upsertServer,
@@ -59,32 +65,43 @@ export default function App() {
     saveTheme,
     saveMonitorTarget,
     pingAllServers,
-  } = useServerStore();
+    isLoadingServers,
+  } = useServerStore(useShallow((state) => ({
+    servers: state.servers,
+    bastions: state.bastions,
+    monitorServerId: state.monitorServerId,
+    monitorBastionId: state.monitorBastionId,
+    selectedServerId: state.selectedServerId,
+    configPollIntervalSec: state.configPollIntervalSec,
+    theme: state.theme,
+    loadServers: state.loadServers,
+    selectServer: state.selectServer,
+    upsertServer: state.upsertServer,
+    deleteServer: state.deleteServer,
+    setServerOrderLocal: state.setServerOrderLocal,
+    saveServerOrder: state.saveServerOrder,
+    upsertBastion: state.upsertBastion,
+    deleteBastion: state.deleteBastion,
+    savePollInterval: state.savePollInterval,
+    saveTheme: state.saveTheme,
+    saveMonitorTarget: state.saveMonitorTarget,
+    pingAllServers: state.pingAllServers,
+    isLoadingServers: state.isLoading,
+  })));
   const {
-    metricsByServer,
-    historyByServer,
-    selectedRange,
     pollIntervalSec,
-    isPollingServer,
-    errorByServer,
     setPollInterval,
-    setSelectedRange,
     fetchMetrics,
     loadMetricsCache,
-    getMetricsForRange,
-    getUptimeForRange,
-  } = useMetricsStore();
+  } = useMetricsStore(useShallow((state) => ({
+    pollIntervalSec: state.pollIntervalSec,
+    setPollInterval: state.setPollInterval,
+    fetchMetrics: state.fetchMetrics,
+    loadMetricsCache: state.loadMetricsCache,
+  })));
   const {
-    inboundsByServer,
-    clientsByInbound,
-    xrayConfigByServer,
-    selectedInboundIdByServer,
-    errorByServer: panelErrorByServer,
-    loadingInboundsById,
-    loadingClientsById,
     isLoadingXrayConfig,
     isSavingXrayConfig,
-    runningActionById,
     actionMessage,
     qrLink,
     qrTitle,
@@ -108,16 +125,66 @@ export default function App() {
     rebootServer,
     downloadConfig,
     refreshGlobalStats,
-  } = useThreeXStore();
+    selectedInboundId,
+    selectedInbounds,
+    selectedClients,
+    selectedXrayConfig,
+    panelError,
+    isLoadingInbounds,
+    isLoadingClients,
+    isRunningAction,
+  } = useThreeXStore(useShallow((state) => ({
+    isLoadingXrayConfig: state.isLoadingXrayConfig,
+    isSavingXrayConfig: state.isSavingXrayConfig,
+    actionMessage: state.actionMessage,
+    qrLink: state.qrLink,
+    qrTitle: state.qrTitle,
+    globalStats: state.globalStats,
+    selectInbound: state.selectInbound,
+    loadInbounds: state.loadInbounds,
+    loadClients: state.loadClients,
+    loadXrayConfig: state.loadXrayConfig,
+    saveXrayConfig: state.saveXrayConfig,
+    uploadRoutingFile: state.uploadRoutingFile,
+    addClient: state.addClient,
+    deleteClient: state.deleteClient,
+    resetClientTraffic: state.resetClientTraffic,
+    resetAllExpired: state.resetAllExpired,
+    deleteAllDisabled: state.deleteAllDisabled,
+    exportClientsCsv: state.exportClientsCsv,
+    extendClient: state.extendClient,
+    generateClientLink: state.generateClientLink,
+    closeQr: state.closeQr,
+    restartXray: state.restartXray,
+    rebootServer: state.rebootServer,
+    downloadConfig: state.downloadConfig,
+    refreshGlobalStats: state.refreshGlobalStats,
+    selectedInboundId: selectedServerId ? state.selectedInboundIdByServer[selectedServerId] ?? null : null,
+    selectedInbounds: selectedServerId ? state.inboundsByServer[selectedServerId] ?? EMPTY_INBOUNDS : EMPTY_INBOUNDS,
+    selectedClients: selectedServerId ? state.clientsByInbound[`${selectedServerId}:${state.selectedInboundIdByServer[selectedServerId]}`] ?? EMPTY_CLIENTS : EMPTY_CLIENTS,
+    selectedXrayConfig: selectedServerId ? state.xrayConfigByServer[selectedServerId] : undefined,
+    panelError: selectedServerId ? state.errorByServer[selectedServerId] : undefined,
+    isLoadingInbounds: selectedServerId ? state.loadingInboundsById[selectedServerId] ?? false : false,
+    isLoadingClients: selectedServerId ? state.loadingClientsById[selectedServerId] ?? false : false,
+    isRunningAction: selectedServerId ? state.runningActionById[selectedServerId] ?? false : false,
+  })));
   const {
-    events,
     toasts,
-    error: eventsError,
     loadEvents,
     attachAlertListeners,
     pushToast,
     dismissToast,
-  } = useEventsStore();
+    events,
+    eventsError,
+  } = useEventsStore(useShallow((state) => ({
+    toasts: state.toasts,
+    loadEvents: state.loadEvents,
+    attachAlertListeners: state.attachAlertListeners,
+    pushToast: state.pushToast,
+    dismissToast: state.dismissToast,
+    events: activeView === "events" ? state.events : EMPTY_EVENTS,
+    eventsError: activeView === "events" ? state.error : null,
+  })));
   const [confirm, setConfirm] = useState<{
     title: string;
     message: string;
@@ -130,42 +197,8 @@ export default function App() {
     [selectedServerId, servers],
   );
 
-  const latestMetricsByServer = useMemo(() => {
-    return Object.fromEntries(
-      Object.entries(historyByServer).map(([serverId, history]) => [
-        serverId,
-        history[history.length - 1],
-      ]),
-    ) as Record<string, MetricPoint | undefined>;
-  }, [historyByServer]);
-
-  const isLoadingInbounds = selectedServerId ? (loadingInboundsById[selectedServerId] ?? false) : false;
-  const isLoadingClients = selectedServerId ? (loadingClientsById[selectedServerId] ?? false) : false;
-  const isRunningAction = selectedServerId ? (runningActionById[selectedServerId] ?? false) : false;
-
-  const selectedInboundId = selectedServerId
-    ? selectedInboundIdByServer[selectedServerId] ?? null
-    : null;
-  const selectedInbounds = selectedServerId ? inboundsByServer[selectedServerId] ?? [] : [];
-  const selectedInbound =
-    selectedInboundId !== null
-      ? selectedInbounds.find((inbound) => inbound.id === selectedInboundId) ?? null
-      : null;
-  const selectedClients =
-    selectedServerId && selectedInboundId !== null
-      ? clientsByInbound[`${selectedServerId}:${selectedInboundId}`] ?? []
-      : [];
-  const selectedMetricsHistory = useMemo(
-    () => (selectedServerId ? getMetricsForRange(selectedServerId, selectedRange) : []),
-    [getMetricsForRange, selectedRange, selectedServerId, historyByServer],
-  );
-  const selectedUptimeSummary = useMemo(
-    () =>
-      selectedServerId
-        ? getUptimeForRange(selectedServerId, selectedRange)
-        : { percent: null, offlineEvents: 0, totalPoints: 0 },
-    [getUptimeForRange, selectedRange, selectedServerId, historyByServer],
-  );
+  const selectedInbound = useMemo(() => selectedInbounds.find((inbound) => inbound.id === selectedInboundId) ?? null,
+    [selectedInboundId, selectedInbounds]);
 
   useEffect(() => {
     void loadServers();
@@ -208,81 +241,50 @@ export default function App() {
       }
     });
 
-    const timer = window.setInterval(() => void loadEvents(), Math.max(10, pollIntervalSec) * 1000);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
       unlisten?.();
     };
-  }, [attachAlertListeners, loadEvents, pollIntervalSec]);
+  }, [attachAlertListeners, loadEvents]);
+
+  const pollSelectedMetrics = useCallback(async () => {
+    if (selectedServerId) await fetchMetrics(selectedServerId);
+  }, [fetchMetrics, selectedServerId]);
+  const panelIdentity = JSON.stringify(servers.map(({ id, panelUrl }) => [id, panelUrl]).sort(([a], [b]) => String(a).localeCompare(String(b))));
+  const pollGlobalStats = useCallback(async () => {
+    await refreshGlobalStats(useServerStore.getState().servers);
+  }, [refreshGlobalStats, panelIdentity]);
+  useSerialPoll(loadEvents, Math.max(10, pollIntervalSec) * 1000, visible && activeView === "events");
+  useSerialPoll(loadMetricsCache, Math.max(10, pollIntervalSec) * 1000,
+    visible && servers.length > 0);
+  useSerialPoll(pingAllServers, Math.max(2, pollIntervalSec) * 1000, visible && servers.length > 0);
+  useSerialPoll(pollSelectedMetrics, Math.max(2, pollIntervalSec) * 1000,
+    visible && activeView === "dashboard" && Boolean(selectedServerId));
+  useSerialPoll(pollGlobalStats, Math.max(30, pollIntervalSec) * 1000, visible && servers.length > 0);
 
   useEffect(() => {
-    if (monitorServerId || monitorBastionId) void loadMetricsCache();
-  }, [monitorServerId, monitorBastionId, loadMetricsCache]);
-
-  useEffect(() => {
-    if (!monitorServerId && !monitorBastionId) return;
-    const timer = window.setInterval(
-      () => void loadMetricsCache(),
-      Math.max(10, pollIntervalSec) * 1000,
-    );
-    return () => window.clearInterval(timer);
-  }, [loadMetricsCache, monitorBastionId, monitorServerId, pollIntervalSec]);
-
-  useEffect(() => {
-    if (servers.length > 0) void pingAllServers();
-  }, [servers.length, pingAllServers]);
-
-  useEffect(() => {
-    if (servers.length === 0) return;
-    const timer = window.setInterval(
-      () => void pingAllServers(),
-      Math.max(2, pollIntervalSec) * 1000,
-    );
-    return () => window.clearInterval(timer);
-  }, [pingAllServers, pollIntervalSec, servers.length]);
-
-  useEffect(() => {
-    if (selectedServerId) void fetchMetrics(selectedServerId);
-  }, [selectedServerId, fetchMetrics]);
-
-  useEffect(() => {
-    if (!selectedServerId) return;
-    const timer = window.setInterval(
-      () => void fetchMetrics(selectedServerId),
-      Math.max(2, pollIntervalSec) * 1000,
-    );
-    return () => window.clearInterval(timer);
-  }, [fetchMetrics, pollIntervalSec, selectedServerId]);
-
-  useEffect(() => {
-    if (!selectedServerId || !selectedServer?.panelUrl) return;
-
+    if (!visible || !selectedServerId || !selectedServer?.panelUrl ||
+      (activeView !== "inbounds" && activeView !== "clients")) return;
     void loadInbounds(selectedServerId);
-  }, [loadInbounds, selectedServer?.panelUrl, selectedServerId]);
+  }, [activeView, loadInbounds, selectedServer?.panelUrl, selectedServerId, visible]);
 
   useEffect(() => {
-    if (activeView !== "routing" || !selectedServerId || !selectedServer?.panelUrl) return;
+    if (visible && activeView === "clients" && selectedServerId && selectedInboundId !== null) {
+      void loadClients(selectedServerId, selectedInboundId);
+    }
+  }, [activeView, loadClients, selectedInboundId, selectedServerId, visible]);
 
+  useEffect(() => {
+    if (!visible || activeView !== "routing" || !selectedServerId || !selectedServer?.panelUrl) return;
     void loadXrayConfig(selectedServerId);
-  }, [activeView, loadXrayConfig, selectedServer?.panelUrl, selectedServerId]);
+  }, [activeView, loadXrayConfig, selectedServer?.panelUrl, selectedServerId, visible]);
 
-  const serverIds = servers.map((s) => s.id).join(",");
-  useEffect(() => {
-    if (servers.length > 0) void refreshGlobalStats(servers);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverIds, refreshGlobalStats]);
-
-  useEffect(() => {
-    if (servers.length === 0) return;
-    const timer = window.setInterval(
-      () => void refreshGlobalStats(servers),
-      Math.max(30, pollIntervalSec) * 1000,
-    );
-    return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pollIntervalSec, refreshGlobalStats, serverIds]);
+  const saveReorderedServers = useCallback(() => {
+    void saveServerOrder().catch((error) => {
+      pushToast("error", `Failed to save server order: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, [pushToast, saveServerOrder]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -356,18 +358,10 @@ export default function App() {
       <Sidebar
         servers={servers}
         selectedServerId={selectedServerId}
-        statusById={statusById}
-        latestMetricsByServer={latestMetricsByServer}
         activeView={activeView}
-        onSelectServer={(serverId) => {
-          selectServer(serverId);
-        }}
+        onSelectServer={selectServer}
         onReorderServers={setServerOrderLocal}
-        onReorderServersEnd={() => {
-          saveServerOrder().catch((error) => {
-            pushToast("error", `Failed to save server order: ${error instanceof Error ? error.message : String(error)}`);
-          });
-        }}
+        onReorderServersEnd={saveReorderedServers}
         onChangeView={setActiveView}
       />
       <div className="main-area">
@@ -407,27 +401,14 @@ export default function App() {
             />
           ) : null}
           {!showOnboarding && activeView === "dashboard" ? (
-            <Dashboard
-              server={selectedServer}
-              metrics={selectedServerId ? metricsByServer[selectedServerId] : undefined}
-              history={selectedMetricsHistory}
-              selectedRange={selectedRange}
-              uptimeSummary={selectedUptimeSummary}
-              status={selectedServerId ? statusById[selectedServerId] : undefined}
-              error={selectedServerId ? errorByServer[selectedServerId] : undefined}
-              isPolling={selectedServerId ? isPollingServer(selectedServerId) : false}
-              onRangeChange={setSelectedRange}
-              onRetry={() => {
-                if (selectedServerId) void fetchMetrics(selectedServerId);
-              }}
-            />
+            <DashboardView server={selectedServer} />
           ) : null}
           {!showOnboarding && activeView === "inbounds" ? (
             <Inbounds
               server={selectedServer}
               inbounds={selectedInbounds}
               selectedInboundId={selectedInboundId}
-              error={selectedServerId ? panelErrorByServer[selectedServerId] : undefined}
+              error={panelError}
               isLoading={isLoadingInbounds}
               isRunningAction={isRunningAction}
               onRefresh={() => {
@@ -449,7 +430,7 @@ export default function App() {
               server={selectedServer}
               inbound={selectedInbound}
               clients={selectedClients}
-              error={selectedServerId ? panelErrorByServer[selectedServerId] : undefined}
+              error={panelError}
               isLoading={isLoadingClients}
               isRunningAction={isRunningAction}
               onRefresh={() => {
@@ -512,8 +493,8 @@ export default function App() {
           {!showOnboarding && activeView === "routing" ? (
             <RoutingEditor
               server={selectedServer}
-              config={selectedServerId ? xrayConfigByServer[selectedServerId] ?? null : null}
-              error={selectedServerId ? panelErrorByServer[selectedServerId] : undefined}
+              config={selectedXrayConfig ?? null}
+              error={panelError}
               isLoading={isLoadingXrayConfig}
               isSaving={isSavingXrayConfig}
               isUploading={isRunningAction}

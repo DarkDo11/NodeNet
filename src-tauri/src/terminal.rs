@@ -10,7 +10,12 @@ use russh::client;
 use russh::keys::{key::PrivateKeyWithHashAlg, load_secret_key};
 use russh::{ChannelMsg, Disconnect};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, OnceLock}, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
@@ -24,7 +29,7 @@ fn known_hosts_lock() -> &'static Mutex<()> {
 
 #[derive(Default)]
 pub struct TerminalState {
-    sessions: Mutex<HashMap<String, mpsc::UnboundedSender<TerminalCommand>>>,
+    sessions: Mutex<HashMap<String, (Uuid, mpsc::UnboundedSender<TerminalCommand>)>>,
 }
 
 #[derive(Debug)]
@@ -88,19 +93,21 @@ pub async fn terminal_connect(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let (tx, rx) = mpsc::unbounded_channel();
+    let generation = Uuid::new_v4();
 
     {
         let mut sessions = state.sessions.lock().await;
         // If a worker already exists for this session_id, shut it down before replacing.
-        if let Some(old_tx) = sessions.remove(&session_id) {
+        if let Some((_, old_tx)) = sessions.remove(&session_id) {
             let _ = old_tx.send(TerminalCommand::Disconnect);
         }
-        sessions.insert(session_id.clone(), tx);
+        sessions.insert(session_id.clone(), (generation, tx));
     }
 
     tauri::async_runtime::spawn(run_terminal_worker(
         app,
         session_id.clone(),
+        generation,
         server,
         cols.max(20),
         rows.max(5),
@@ -143,7 +150,7 @@ pub async fn terminal_disconnect(
     state: State<'_, TerminalState>,
 ) -> Result<(), String> {
     let sender = state.sessions.lock().await.remove(&session_id);
-    if let Some(sender) = sender {
+    if let Some((_, sender)) = sender {
         let _ = sender.send(TerminalCommand::Disconnect);
     }
     Ok(())
@@ -158,7 +165,7 @@ async fn send_terminal_command(
     let sender = sessions
         .get(session_id)
         .ok_or_else(|| "terminal session was not found".to_string())?;
-    sender.send(command).map_err(|_| {
+    sender.1.send(command).map_err(|_| {
         "terminal session is not accepting commands; it may be reconnecting".to_string()
     })
 }
@@ -166,6 +173,7 @@ async fn send_terminal_command(
 async fn run_terminal_worker(
     app: AppHandle,
     session_id: String,
+    generation: Uuid,
     server: ServerConfig,
     mut cols: u32,
     mut rows: u32,
@@ -251,12 +259,18 @@ async fn run_terminal_worker(
         reconnect_delay = (reconnect_delay * 2).min(Duration::from_secs(8));
     }
 
-    // Remove the session entry when the worker exits so callers don't see a stale sender.
-    app.state::<TerminalState>()
-        .sessions
-        .lock()
-        .await
-        .remove(&session_id);
+    remove_worker_sender(&app.state::<TerminalState>(), &session_id, generation).await;
+}
+
+async fn remove_worker_sender(state: &TerminalState, session_id: &str, generation: Uuid) {
+    let mut sessions = state.sessions.lock().await;
+    if sessions
+        .get(session_id)
+        .map(|(current, _)| *current == generation)
+        .unwrap_or(false)
+    {
+        sessions.remove(session_id);
+    }
 }
 
 struct LiveTerminal {
@@ -496,13 +510,19 @@ async fn run_live_terminal(
     live: &mut LiveTerminal,
     rx: &mut mpsc::UnboundedReceiver<TerminalCommand>,
 ) -> LiveResult {
-    loop {
+    let mut stdout = ssh::lifecycle::Utf8Batch::default();
+    let mut stderr = ssh::lifecycle::Utf8Batch::default();
+    let mut pending = String::new();
+    let mut flush = tokio::time::interval(Duration::from_millis(40));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = 'session: loop {
         tokio::select! {
-            Some(command) = rx.recv() => {
+            command = rx.recv() => {
+                let Some(command) = command else { break 'session LiveResult::Disconnect; };
                 match command {
                     TerminalCommand::Input(data) => {
                         if let Err(error) = live.channel.data(data.as_bytes()).await {
-                            return LiveResult::Reconnect {
+                            break 'session LiveResult::Reconnect {
                                 next_cols: live.cols,
                                 next_rows: live.rows,
                                 message: format!("SSH input failed: {error}"),
@@ -513,36 +533,41 @@ async fn run_live_terminal(
                         live.cols = cols;
                         live.rows = rows;
                         if let Err(error) = live.channel.window_change(cols, rows, 0, 0).await {
-                            return LiveResult::Reconnect {
+                            break 'session LiveResult::Reconnect {
                                 next_cols: live.cols,
                                 next_rows: live.rows,
                                 message: format!("SSH resize failed: {error}"),
                             };
                         }
                     }
-                    TerminalCommand::Disconnect => return LiveResult::Disconnect,
+                    TerminalCommand::Disconnect => break 'session LiveResult::Disconnect,
                 }
+            }
+            _ = flush.tick() => {
+                if !pending.is_empty() { emit_output(app, session_id, server_id, &pending); pending.clear(); }
             }
             message = live.channel.wait() => {
                 match message {
                     Some(ChannelMsg::Data { data }) => {
-                        emit_output(app, session_id, server_id, &String::from_utf8_lossy(&data));
+                        stdout.push(&data);
+                        pending.push_str(&stdout.take(false));
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        emit_output(app, session_id, server_id, &String::from_utf8_lossy(&data));
+                        stderr.push(&data);
+                        pending.push_str(&stderr.take(false));
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         if exit_status == 0 {
-                            return LiveResult::Done;
+                            break 'session LiveResult::Done;
                         }
-                        return LiveResult::Reconnect {
+                        break 'session LiveResult::Reconnect {
                             next_cols: live.cols,
                             next_rows: live.rows,
                             message: format!("Remote shell exited with status {exit_status}"),
                         };
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        return LiveResult::Reconnect {
+                        break 'session LiveResult::Reconnect {
                             next_cols: live.cols,
                             next_rows: live.rows,
                             message: "SSH channel closed".to_string(),
@@ -552,7 +577,17 @@ async fn run_live_terminal(
                 }
             }
         }
+        if pending.len() >= 16 * 1024 {
+            emit_output(app, session_id, server_id, &pending);
+            pending.clear();
+        }
+    };
+    pending.push_str(&stdout.take(true));
+    pending.push_str(&stderr.take(true));
+    if !pending.is_empty() {
+        emit_output(app, session_id, server_id, &pending);
     }
+    result
 }
 
 fn emit_output(app: &AppHandle, session_id: &str, server_id: &str, data: &str) {
@@ -634,7 +669,8 @@ async fn write_known_hosts(
         path,
         serde_json::to_string_pretty(&known_hosts.0)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-    ).await?;
+    )
+    .await?;
 
     Ok(())
 }
@@ -645,4 +681,28 @@ fn known_hosts_path() -> Result<PathBuf> {
 
 fn terminal_host_key(server: &ServerConfig) -> String {
     format!("{}:{}", server.host, server.ssh_port)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[tokio::test]
+    async fn retiring_worker_cannot_remove_reconnected_session() {
+        let state = TerminalState::default();
+        let old = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state
+            .sessions
+            .lock()
+            .await
+            .insert("session".to_owned(), (current, tx));
+        remove_worker_sender(&state, "session", old).await;
+        let sessions = state.sessions.lock().await;
+        let (_, sender) = sessions
+            .get("session")
+            .expect("new session must remain registered");
+        sender.send(TerminalCommand::Input("ready".into())).unwrap();
+        assert!(matches!(rx.recv().await,Some(TerminalCommand::Input(text)) if text=="ready"));
+    }
 }

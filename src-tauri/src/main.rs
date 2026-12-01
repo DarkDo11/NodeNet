@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod keychain;
 mod metrics;
+mod metrics_cache;
 mod monitor;
 mod secrets;
 mod ssh;
@@ -29,6 +30,9 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
+                let _ = window.emit("app-visibility-changed", false);
+            } else if matches!(event, WindowEvent::Focused(true)) {
+                let _ = window.emit("app-visibility-changed", true);
             }
         })
         .setup(|app| {
@@ -109,6 +113,8 @@ fn main() {
             commands::create_ssh_key_pair,
             commands::load_metrics_cache,
             commands::save_metrics_cache,
+            commands::append_metrics_cache,
+            ssh::cancel_streaming_command,
             commands::get_public_ip,
             commands::list_ssl_certificates,
             tray::rebuild_tray,

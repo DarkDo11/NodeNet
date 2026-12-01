@@ -1,5 +1,6 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { motion } from "framer-motion";
+import { memo } from "react";
+import { formatDateTime } from "../lib/dateFormatters";
 import {
   Activity,
   ArrowDown,
@@ -14,7 +15,7 @@ import {
   Timer,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import MetricChart from "./MetricChart";
+import MetricChart, { type ChartSeries } from "./MetricChart";
 import type { MetricPoint, MetricsRange, PingResult, ServerConfig, ServerMetrics } from "../types";
 
 interface DashboardProps {
@@ -34,15 +35,6 @@ interface DashboardProps {
   onRetry: () => void;
 }
 
-const cardVariants = {
-  hidden: { opacity: 0, y: 12 },
-  visible: (index: number) => ({
-    opacity: 1,
-    y: 0,
-    transition: { delay: index * 0.04, duration: 0.28 },
-  }),
-};
-
 const formatPercent = (value = 0) => `${value.toFixed(1)}%`;
 const CPU_LOAD_TOOLTIP = "loadavg 1m / CPU cores * 100";
 
@@ -60,6 +52,19 @@ const formatRate = (bytes = 0) => {
   if (bytes >= 1_000) return `${(bytes / 1_000).toFixed(1)} KB/s`;
   return `${bytes.toFixed(0)} B/s`;
 };
+
+const RESOURCE_SERIES: ChartSeries[] = [
+  { key: "cpu", name: "CPU Load", color: "#ffcc66" },
+  { key: "ram", name: "RAM", color: "#51d88a" },
+  { key: "disk", name: "Disk", color: "#57b9ff" },
+];
+const TRAFFIC_SERIES: ChartSeries[] = [
+  { key: "rxRateBps", name: "Download", color: "#51d88a", type: "area" },
+  { key: "txRateBps", name: "Upload", color: "#57b9ff", type: "area" },
+];
+const PING_SERIES: ChartSeries[] = [{ key: "pingMs", name: "Google 204", color: "#ffcc66" }];
+const NON_NEGATIVE_DOMAIN: [number, "auto"] = [0, "auto"];
+const formatChartPercent = (value: number) => `${value.toFixed(0)}%`;
 
 const latestPoint = (history: MetricPoint[]) => history[history.length - 1];
 
@@ -103,12 +108,8 @@ function MetricCard({
   tooltip?: string;
 }) {
   return (
-    <motion.article
+    <article
       className={`metric-card ${accent}`}
-      custom={index}
-      initial="hidden"
-      animate="visible"
-      variants={cardVariants}
       title={tooltip}
       aria-label={tooltip ? `${label}: ${value}. ${tooltip}` : undefined}
     >
@@ -118,27 +119,23 @@ function MetricCard({
       </div>
       <strong>{value}</strong>
       <small>{detail}</small>
-    </motion.article>
+    </article>
   );
 }
 
 function MetricSkeleton({ index }: { index: number }) {
   return (
-    <motion.article
+    <article
       className="metric-card skeleton-card"
-      custom={index}
-      initial="hidden"
-      animate="visible"
-      variants={cardVariants}
     >
       <span className="skeleton-line short" />
       <span className="skeleton-line tall" />
       <span className="skeleton-line" />
-    </motion.article>
+    </article>
   );
 }
 
-export default function Dashboard({
+function Dashboard({
   server,
   metrics,
   history,
@@ -299,39 +296,34 @@ export default function Dashboard({
           description={CPU_LOAD_TOOLTIP}
           data={history}
           range={selectedRange}
-          domain={[0, "auto"]}
-          unitFormatter={(value) => `${value.toFixed(0)}%`}
-          series={[
-            { key: "cpu", name: "CPU Load", color: "#ffcc66" },
-            { key: "ram", name: "RAM", color: "#51d88a" },
-            { key: "disk", name: "Disk", color: "#57b9ff" },
-          ]}
+          domain={NON_NEGATIVE_DOMAIN}
+          unitFormatter={formatChartPercent}
+          series={RESOURCE_SERIES}
         />
         <MetricChart
           title="Traffic rate"
           data={history}
           range={selectedRange}
           unitFormatter={formatRate}
-          series={[
-            { key: "rxRateBps", name: "Download", color: "#51d88a", type: "area" },
-            { key: "txRateBps", name: "Upload", color: "#57b9ff", type: "area" },
-          ]}
+          series={TRAFFIC_SERIES}
         />
         <MetricChart
           title="Google 204 latency"
           data={history}
           range={selectedRange}
-          domain={[0, "auto"]}
+          domain={NON_NEGATIVE_DOMAIN}
           unitFormatter={formatPingChartValue}
-          series={[{ key: "pingMs", name: "Google 204", color: "#ffcc66" }]}
+          series={PING_SERIES}
         />
       </section>
 
       <footer className="dashboard-footer">
         <Gauge size={15} />
-        <span>Last sample {metrics ? new Date(metrics.timestamp).toLocaleString() : "--"}</span>
+        <span>Last sample {metrics ? formatDateTime(metrics.timestamp) : "--"}</span>
         <Activity size={15} />
       </footer>
     </main>
   );
 }
+
+export default memo(Dashboard);

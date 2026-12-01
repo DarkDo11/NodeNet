@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import { CheckCircle2, Clipboard, RefreshCw, XCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { CommandOutputEvent } from "../types";
+import { appendCommandOutput } from "../lib/commandOutput";
 
 interface CommandOutputModalProps {
   title: string;
@@ -31,6 +32,7 @@ export default function CommandOutputModal({
   const [running, setRunning] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   useEffect(() => {
     onCompleteRef.current = onComplete;
@@ -41,18 +43,21 @@ export default function CommandOutputModal({
     if (!host) return;
 
     let disposed = false;
-    sessionIdRef.current = crypto.randomUUID();
+    const sessionId = crypto.randomUUID();
+    sessionIdRef.current = sessionId;
     completedRef.current = false;
     outputRef.current = "";
     setRunning(true);
     setError(null);
+    setCancelling(false);
     const terminal = new Terminal({
       cursorBlink: false,
       disableStdin: true,
       fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
       fontSize: 12,
       lineHeight: 1.18,
-      scrollback: 20_000,
+      scrollback: 4_000,
+      convertEol: true,
       theme: {
         background: "#07080b",
         foreground: "#eef1f6",
@@ -79,11 +84,12 @@ export default function CommandOutputModal({
       onCompleteRef.current?.(nextError);
     };
 
-    const unlistenPromise = listen<CommandOutputEvent>("command-output", (event) => {
-      if (event.payload.sessionId !== sessionIdRef.current) return;
+    const unlistenPromise = listen<CommandOutputEvent & { chunk?: boolean }>("command-output", (event) => {
+      if (disposed || event.payload.sessionId !== sessionId) return;
       if (event.payload.line) {
-        terminal.writeln(event.payload.line);
-        outputRef.current = `${outputRef.current}${event.payload.line}\n`;
+        const chunk = event.payload.chunk ? event.payload.line : `${event.payload.line}\n`;
+        terminal.write(chunk);
+        outputRef.current = appendCommandOutput(outputRef.current, chunk);
       }
       if (event.payload.done) {
         finish(event.payload.line || null);
@@ -97,15 +103,15 @@ export default function CommandOutputModal({
           : invoke("run_streaming_command", {
               serverId,
               command,
-              sessionId: sessionIdRef.current,
+              sessionId,
             }),
       )
       .then(() => undefined)
       .catch((err) => {
-        if (completedRef.current) return;
+        if (disposed || completedRef.current) return;
         const message = err instanceof Error ? err.message : String(err);
         terminal.writeln(message);
-        outputRef.current = `${outputRef.current}${message}\n`;
+        outputRef.current = appendCommandOutput(outputRef.current, `${message}\n`);
         finish(message);
       });
 
@@ -117,6 +123,16 @@ export default function CommandOutputModal({
       terminalRef.current = null;
     };
   }, [command, serverId]);
+
+  const cancelCommand = async () => {
+    setCancelling(true);
+    try {
+      await invoke("cancel_streaming_command", { sessionId: sessionIdRef.current });
+    } catch (err) {
+      setCancelling(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const copyOutput = async () => {
     await navigator.clipboard.writeText(outputRef.current);
@@ -147,6 +163,11 @@ export default function CommandOutputModal({
               <Clipboard size={16} />
               <span>{copied ? "Copied" : "Copy"}</span>
             </button>
+            {running && (
+              <button className="command-button" disabled={cancelling} onClick={() => void cancelCommand()}>
+                {cancelling ? "Stopping…" : "Stop command"}
+              </button>
+            )}
             <button className="command-button" disabled={running} onClick={onClose}>
               Close
             </button>

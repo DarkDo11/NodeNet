@@ -189,10 +189,34 @@ export const useServerStore = create<ServerState>((set, get) => ({
     if (get()._pingAllInFlight) return;
     set({ _pingAllInFlight: true });
     try {
-      const { servers, pingServer } = get();
-      await Promise.allSettled(servers.map((server) => pingServer(server.id)));
+      const servers = get().servers;
+      const results: PingResult[] = [];
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(6, servers.length) }, async () => {
+        while (next < servers.length) {
+          const server = servers[next++];
+          try {
+            results.push(await invoke<PingResult>("ping_server", { serverId: server.id }));
+          } catch (error) {
+            results.push({
+              serverId: server.id, latencyMs: null, status: "offline",
+              message: error instanceof Error ? error.message : String(error),
+              checkedAt: new Date().toISOString(),
+            });
+          }
+        }
+      }));
+      set((state) => {
+        const currentIds = new Set(state.servers.map((server) => server.id));
+        const statusById = { ...state.statusById };
+        for (const result of results) {
+          if (currentIds.has(result.serverId)) {
+            statusById[result.serverId] = softenTransientOffline(result, state.statusById[result.serverId]);
+          }
+        }
+        return { statusById, _pingAllInFlight: false };
+      });
     } finally {
-      set({ _pingAllInFlight: false });
+      if (get()._pingAllInFlight) set({ _pingAllInFlight: false });
     }
-  },
-}));
+  },}));

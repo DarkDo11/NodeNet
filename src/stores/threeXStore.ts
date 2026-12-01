@@ -105,6 +105,34 @@ const statsFromTotals = (up: number, down: number): GlobalTrafficStats => {
   };
 };
 
+const inboundRequests = new Map<string, Promise<ThreeXInbound[]>>();
+const inboundLoads = new Map<string, Promise<void>>();
+const clientLoads = new Map<string, Promise<void>>();
+let globalRefresh: Promise<void> | null = null;
+let globalRefreshKey = "";
+
+const fetchInbounds = (serverId: string) => {
+  const pending = inboundRequests.get(serverId);
+  if (pending) return pending;
+  const request = invoke<ThreeXInbound[]>("get_inbounds", { serverId }).finally(() => {
+    if (inboundRequests.get(serverId) === request) inboundRequests.delete(serverId);
+  });
+  inboundRequests.set(serverId, request);
+  return request;
+};
+
+// Mutation refreshes must be newer than every read dispatched before the
+// write. Ordinary view refreshes may still share their in-flight request.
+const freshClientsAfterMutation = async (serverId: string, inboundId: number) => {
+  await clientLoads.get(inboundKey(serverId, inboundId));
+  await useThreeXStore.getState().loadClients(serverId, inboundId);
+};
+const freshInboundsAfterMutation = async (serverId: string) => {
+  await inboundRequests.get(serverId)?.catch(() => undefined);
+  await inboundLoads.get(serverId);
+  await useThreeXStore.getState().loadInbounds(serverId);
+};
+
 export const useThreeXStore = create<ThreeXState>((set, get) => ({
   inboundsByServer: {},
   clientsByInbound: {},
@@ -129,66 +157,57 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
       },
     })),
 
-  loadInbounds: async (serverId) => {
-    set((state) => ({ loadingInboundsById: { ...state.loadingInboundsById, [serverId]: true } }));
-    try {
-      const inbounds = await invoke<ThreeXInbound[]>("get_inbounds", { serverId });
-      const currentSelected = get().selectedInboundIdByServer[serverId];
-      const selectedInboundId =
-        currentSelected && inbounds.some((inbound) => inbound.id === currentSelected)
-          ? currentSelected
-          : inbounds[0]?.id ?? null;
-
-      set((state) => ({
-        inboundsByServer: {
-          ...state.inboundsByServer,
-          [serverId]: inbounds,
-        },
-        selectedInboundIdByServer: {
-          ...state.selectedInboundIdByServer,
-          [serverId]: selectedInboundId,
-        },
-        errorByServer: {
-          ...state.errorByServer,
-          [serverId]: "",
-        },
-        loadingInboundsById: { ...state.loadingInboundsById, [serverId]: false },
-      }));
-
-      if (selectedInboundId !== null) {
-        await get().loadClients(serverId, selectedInboundId);
+  loadInbounds: (serverId) => {
+    const pending = inboundLoads.get(serverId);
+    if (pending) return pending;
+    const request = (async () => {
+      set((state) => ({ loadingInboundsById: { ...state.loadingInboundsById, [serverId]: true } }));
+      try {
+        const inbounds = await fetchInbounds(serverId);
+        const currentSelected = get().selectedInboundIdByServer[serverId];
+        const selectedInboundId = currentSelected != null && inbounds.some((inbound) => inbound.id === currentSelected)
+          ? currentSelected : inbounds[0]?.id ?? null;
+        set((state) => ({
+          inboundsByServer: { ...state.inboundsByServer, [serverId]: inbounds },
+          selectedInboundIdByServer: { ...state.selectedInboundIdByServer, [serverId]: selectedInboundId },
+          errorByServer: { ...state.errorByServer, [serverId]: "" },
+        }));
+      } catch (error) {
+        set((state) => ({ errorByServer: {
+          ...state.errorByServer, [serverId]: error instanceof Error ? error.message : String(error),
+        } }));
+      } finally {
+        set((state) => ({ loadingInboundsById: { ...state.loadingInboundsById, [serverId]: false } }));
       }
-    } catch (error) {
-      set((state) => ({
-        errorByServer: {
-          ...state.errorByServer,
-          [serverId]: error instanceof Error ? error.message : String(error),
-        },
-        loadingInboundsById: { ...state.loadingInboundsById, [serverId]: false },
-      }));
-    }
+    })().finally(() => { if (inboundLoads.get(serverId) === request) inboundLoads.delete(serverId); });
+    inboundLoads.set(serverId, request);
+    return request;
   },
 
-  loadClients: async (serverId, inboundId) => {
-    set((state) => ({ loadingClientsById: { ...state.loadingClientsById, [serverId]: true } }));
-    try {
-      const clients = await invoke<ThreeXClient[]>("get_clients", { serverId, inboundId });
-      set((state) => ({
-        clientsByInbound: {
-          ...state.clientsByInbound,
-          [inboundKey(serverId, inboundId)]: clients,
-        },
-        loadingClientsById: { ...state.loadingClientsById, [serverId]: false },
-      }));
-    } catch (error) {
-      set((state) => ({
-        errorByServer: {
-          ...state.errorByServer,
-          [serverId]: error instanceof Error ? error.message : String(error),
-        },
-        loadingClientsById: { ...state.loadingClientsById, [serverId]: false },
-      }));
-    }
+  loadClients: (serverId, inboundId) => {
+    const key = inboundKey(serverId, inboundId);
+    const pending = clientLoads.get(key);
+    if (pending) return pending;
+    const request = (async () => {
+      set((state) => ({ loadingClientsById: { ...state.loadingClientsById, [serverId]: true } }));
+      try {
+        const clients = await invoke<ThreeXClient[]>("get_clients", { serverId, inboundId });
+        set((state) => ({
+          clientsByInbound: { ...state.clientsByInbound, [key]: clients },
+          errorByServer: { ...state.errorByServer, [serverId]: "" },
+        }));
+      } catch (error) {
+        set((state) => ({ errorByServer: {
+          ...state.errorByServer, [serverId]: error instanceof Error ? error.message : String(error),
+        } }));
+      }
+    })().finally(() => {
+      if (clientLoads.get(key) === request) clientLoads.delete(key);
+      const stillLoading = [...clientLoads.keys()].some((other) => other.startsWith(`${serverId}:`));
+      set((state) => ({ loadingClientsById: { ...state.loadingClientsById, [serverId]: stillLoading } }));
+    });
+    clientLoads.set(key, request);
+    return request;
   },
 
   loadXrayConfig: async (serverId) => {
@@ -270,8 +289,8 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       await invoke<ThreeXClient>("add_client", { serverId, inboundId, name, limitGb, expireDays });
-      await get().loadInbounds(serverId);
-      await get().loadClients(serverId, inboundId);
+      await freshInboundsAfterMutation(serverId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: "Client added" }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -282,8 +301,8 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       await invoke("delete_client", { serverId, inboundId, clientId });
-      await get().loadInbounds(serverId);
-      await get().loadClients(serverId, inboundId);
+      await freshInboundsAfterMutation(serverId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: "Client deleted" }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -294,7 +313,7 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       await invoke("reset_client_traffic", { serverId, inboundId, clientId });
-      await get().loadClients(serverId, inboundId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: "Traffic reset" }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -305,7 +324,7 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       const count = await invoke<number>("reset_all_expired_clients", { serverId, inboundId });
-      await get().loadClients(serverId, inboundId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: `Reset ${count} expired clients` }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -316,8 +335,8 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       const count = await invoke<number>("delete_all_disabled_clients", { serverId, inboundId });
-      await get().loadInbounds(serverId);
-      await get().loadClients(serverId, inboundId);
+      await freshInboundsAfterMutation(serverId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: `Deleted ${count} disabled clients` }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -338,7 +357,7 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: true }, actionMessage: "" }));
     try {
       await invoke<ThreeXClient>("extend_client", { serverId, inboundId, clientId, days });
-      await get().loadClients(serverId, inboundId);
+      await freshClientsAfterMutation(serverId, inboundId);
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: `Extended by ${days} days` }));
     } catch (error) {
       set((s) => ({ runningActionById: { ...s.runningActionById, [serverId]: false }, actionMessage: error instanceof Error ? error.message : String(error) }));
@@ -391,36 +410,33 @@ export const useThreeXStore = create<ThreeXState>((set, get) => ({
     }
   },
 
-  refreshGlobalStats: async (servers) => {
-    const panelServers = servers.filter((server) => server.panelUrl);
-    if (panelServers.length === 0) {
-      set({ globalStats: emptyGlobalStats });
-      return;
+  refreshGlobalStats: (servers) => {
+    const key = JSON.stringify(servers.filter((server) => server.panelUrl).map(({ id, panelUrl }) => [id, panelUrl]).sort(([a], [b]) => String(a).localeCompare(String(b))));
+    if (globalRefresh) {
+      if (globalRefreshKey === key) return globalRefresh;
+      return globalRefresh.then(() => get().refreshGlobalStats(servers));
     }
-
-    const results = await Promise.allSettled(
-      panelServers.map((server) =>
-        invoke<ThreeXInbound[]>("get_inbounds", { serverId: server.id }),
-      ),
-    );
-
-    const fulfilled = results.filter(
-      (result): result is PromiseFulfilledResult<ThreeXInbound[]> => result.status === "fulfilled",
-    );
-    if (fulfilled.length === 0) {
-      return;
-    }
-
-    const totals = fulfilled
-      .map((result) => totalTraffic(result.value))
-      .reduce(
-        (acc, item) => ({
-          up: acc.up + item.up,
-          down: acc.down + item.down,
-        }),
-        { up: 0, down: 0 },
+    globalRefreshKey = key;
+    const request = (async () => {
+      const panelServers = servers.filter((server) => server.panelUrl);
+      if (panelServers.length === 0) {
+        set({ globalStats: emptyGlobalStats });
+        return;
+      }
+      const results: ThreeXInbound[][] = [];
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(4, panelServers.length) }, async () => {
+        while (next < panelServers.length) {
+          try { results.push(await fetchInbounds(panelServers[next++].id)); }
+          catch { /* Keep successful servers usable while a panel is unavailable. */ }
+        }
+      }));
+      if (results.length === 0) return;
+      const totals = results.map(totalTraffic).reduce(
+        (acc, item) => ({ up: acc.up + item.up, down: acc.down + item.down }), { up: 0, down: 0 },
       );
-
-    set({ globalStats: statsFromTotals(totals.up, totals.down) });
-  },
-}));
+      set({ globalStats: statsFromTotals(totals.up, totals.down) });
+    })().finally(() => { if (globalRefresh === request) globalRefresh = null; });
+    globalRefresh = request;
+    return request;
+  },}));

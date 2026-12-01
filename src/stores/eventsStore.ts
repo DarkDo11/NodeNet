@@ -23,31 +23,44 @@ const toastFromEvent = (event: AlertEvent): ToastMessage => ({
   message: event.message,
 });
 
-export const useEventsStore = create<EventsState>((set) => ({
+let eventsLoad: Promise<void> | null = null;
+
+export const useEventsStore = create<EventsState>((set, get) => ({
   events: [],
   toasts: [],
   error: null,
 
-  loadEvents: async () => {
-    try {
-      const events = await invoke<AlertEvent[]>("get_events");
-      set((state) => {
-        const knownIds = new Set(state.events.map((event) => event.id));
-        const toastIds = new Set(state.toasts.map((toast) => toast.id));
-        const newEvents = events.filter((event) => !knownIds.has(event.id));
-        const newToasts = newEvents
-          .filter((event) => !toastIds.has(event.id))
-          .map(toastFromEvent);
-
-        return {
-          events,
-          error: null,
-          toasts: [...newToasts, ...state.toasts].slice(0, 5),
-        };
-      });
-    } catch (error) {
-      set({ error: error instanceof Error ? error.message : String(error) });
-    }
+  loadEvents: () => {
+    if (eventsLoad) return eventsLoad;
+    const beforeLoadIds = new Set(get().events.map((event) => event.id));
+    const request = (async () => {
+      try {
+        const snapshot = await invoke<AlertEvent[]>("get_events");
+        set((state) => {
+          const arriving = state.events.filter((event) => !beforeLoadIds.has(event.id));
+          const seen = new Set<string>();
+          const events = [...arriving, ...snapshot].filter((event) => {
+            if (seen.has(event.id)) return false;
+            seen.add(event.id);
+            return true;
+          }).slice(0, 500);
+          const knownIds = new Set(state.events.map((event) => event.id));
+          const toastIds = new Set(state.toasts.map((toast) => toast.id));
+          const newToasts = events.filter((event) => !knownIds.has(event.id) && !toastIds.has(event.id)).map(toastFromEvent);
+          const unchanged = events.length === state.events.length && events.every((event, i) => event.id === state.events[i].id);
+          if (unchanged && newToasts.length === 0 && state.error === null) return state;
+          return {
+            events: unchanged ? state.events : events,
+            error: null,
+            toasts: newToasts.length ? [...newToasts, ...state.toasts].slice(0, 5) : state.toasts,
+          };
+        });
+      } catch (error) {
+        set({ error: error instanceof Error ? error.message : String(error) });
+      }
+    })().finally(() => { if (eventsLoad === request) eventsLoad = null; });
+    eventsLoad = request;
+    return request;
   },
 
   attachAlertListeners: async () => {

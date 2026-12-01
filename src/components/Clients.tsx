@@ -1,6 +1,10 @@
 import { Download, Plus, QrCode, RefreshCw, RotateCcw, Search, Timer, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { ServerConfig, ThreeXClient, ThreeXInbound } from "../types";
+
+import Pagination from "./Pagination";
+
+const PAGE_SIZE = 24;
 
 interface ClientsProps {
   server: ServerConfig | null;
@@ -28,7 +32,7 @@ const formatBytes = (bytes: number) => {
   return `${bytes.toFixed(0)} B`;
 };
 
-export default function Clients({
+function Clients({
   server,
   inbound,
   clients,
@@ -54,6 +58,9 @@ export default function Clients({
   const [sortKey, setSortKey] = useState<"email" | "traffic" | "expiry">("email");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
 
+  const [page, setPage] = useState(0);
+  useEffect(() => { setPage(0); }, [server?.id, inbound?.id, query, statusFilter, sortKey, sortDirection]);
+
   const canAct = Boolean(server && inbound) && !isRunningAction;
   const visibleClients = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -76,6 +83,9 @@ export default function Clients({
       });
     return sorted;
   }, [clients, query, sortDirection, sortKey, statusFilter]);
+
+  const currentPage = Math.min(page, Math.max(0, Math.ceil(visibleClients.length / PAGE_SIZE) - 1));
+  const pageClients = visibleClients.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
 
   const changeSort = (nextKey: "email" | "traffic" | "expiry") => {
     if (sortKey === nextKey) {
@@ -171,7 +181,7 @@ export default function Clients({
           <button className="command-button" onClick={() => changeSort("traffic")}>Traffic</button>
           <button className="command-button" onClick={() => changeSort("expiry")}>Expiry</button>
         </div>
-        <span className="client-count">Showing {visibleClients.length} of {clients.length} clients</span>
+        <span className="client-count">Showing {visibleClients.length ? currentPage * PAGE_SIZE + 1 : 0}–{Math.min((currentPage + 1) * PAGE_SIZE, visibleClients.length)} of {visibleClients.length} matches · {clients.length} clients</span>
         <button className="command-button" disabled={!canAct} onClick={onResetAllExpired}>
           <RotateCcw size={16} />
           <span>Reset all expired</span>
@@ -186,6 +196,8 @@ export default function Clients({
         </button>
       </section>
 
+      <Pagination page={currentPage} pageSize={PAGE_SIZE} total={visibleClients.length}
+        label="clients" onPage={setPage} />
       <section className="clients-grid">
         {isLoading && clients.length === 0
           ? Array.from({ length: 6 }, (_, index) => (
@@ -196,7 +208,7 @@ export default function Clients({
               <span className="skeleton-line" />
             </article>
           ))
-          : visibleClients.map((client) => {
+          : pageClients.map((client) => {
           const used = client.up + client.down;
 
           return (
@@ -274,3 +286,5 @@ export default function Clients({
     </main>
   );
 }
+
+export default memo(Clients);

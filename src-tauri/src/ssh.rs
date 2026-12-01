@@ -1,3 +1,4 @@
+pub(crate) mod lifecycle;
 use crate::{config::ServerConfig, keychain, util::expand_tilde};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -13,10 +14,9 @@ use std::{
 };
 use tauri::{self, AppHandle, Emitter};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
     net::TcpStream,
     process::{Child, Command},
-    sync::Mutex,
+    sync::{watch, Mutex},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -29,15 +29,24 @@ const SSH_CONNECT_TIMEOUT_SECS: u64 = 8;
 const SSH_COMMAND_TIMEOUT_SECS: u64 = 28;
 const SSH_RETRY_ATTEMPTS: usize = 3;
 const SSH_IDLE_TIMEOUT_SECS: u64 = 120;
+const STREAMING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+type ActiveStreams = Mutex<HashMap<String, watch::Sender<bool>>>;
+static ACTIVE_STREAMS: LazyLock<ActiveStreams> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-type SshConnectionPool = Mutex<HashMap<String, Arc<Mutex<SshConnection>>>>;
+type SshConnectionPool = lifecycle::ResourceCache<Arc<SshConnection>>;
 
-static SSH_POOL: LazyLock<SshConnectionPool> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SSH_POOL: LazyLock<SshConnectionPool> = LazyLock::new(SshConnectionPool::default);
 
 #[derive(Debug)]
 pub struct SshConnection {
     control_path: PathBuf,
-    last_used: Instant,
+    _master: Child,
+}
+
+impl Drop for SshConnection {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.control_path);
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +105,8 @@ pub struct CommandOutputEvent {
     pub server_id: String,
     pub line: String,
     pub done: bool,
+    /// `line` is an exact text chunk when true; legacy events remain lines.
+    pub chunk: bool,
 }
 
 pub fn keychain_account(server: &ServerConfig) -> String {
@@ -151,34 +162,11 @@ pub fn start_connection_reaper() {
 }
 
 async fn reap_stale_connections() {
-    // Phase 1: collect stale entries — capture Arc pointer + control_path while pool is locked.
-    let stale: Vec<(String, Arc<Mutex<SshConnection>>, std::path::PathBuf)> = {
-        let pool = SSH_POOL.lock().await;
-        pool.iter()
-            .filter_map(|(key, conn)| {
-                conn.try_lock()
-                    .ok()
-                    .filter(|c| c.last_used.elapsed() >= Duration::from_secs(SSH_IDLE_TIMEOUT_SECS))
-                    .map(|c| (key.clone(), conn.clone(), c.control_path.clone()))
-            })
-            .collect()
-    };
-
-    if stale.is_empty() {
-        return;
-    }
-
-    // Phase 2: remove only the exact Arc we captured — prevents removing a freshly-inserted
-    // connection that reused the same key between the two lock acquisitions.
-    let mut pool = SSH_POOL.lock().await;
-    for (key, arc, control_path) in stale {
-        if let Some(existing) = pool.get(&key) {
-            if Arc::ptr_eq(existing, &arc) {
-                pool.remove(&key);
-                let _ = fs::remove_file(&control_path);
-            }
-        }
-    }
+    SSH_POOL
+        .reap_idle(Duration::from_secs(SSH_IDLE_TIMEOUT_SECS), |connection| {
+            Arc::strong_count(connection) > 1
+        })
+        .await;
 }
 
 pub fn cleanup_stale_sockets() {
@@ -518,12 +506,33 @@ pub async fn execute_streaming_combined(
     remote_command: &str,
     session_id: &str,
 ) -> Result<()> {
-    let result = execute_streaming_once(app, server, remote_command, session_id).await;
+    let (cancel, mut cancelled) = watch::channel(false);
+    {
+        let mut streams = ACTIVE_STREAMS.lock().await;
+        if streams.contains_key(session_id) {
+            bail!("streaming session already exists");
+        }
+        streams.insert(session_id.to_owned(), cancel);
+    }
+    let result =
+        execute_streaming_once(app, server, remote_command, session_id, &mut cancelled).await;
+    ACTIVE_STREAMS.lock().await.remove(session_id);
     match &result {
         Ok(()) => emit_command_output(app, server, session_id, "", true),
         Err(error) => emit_command_output(app, server, session_id, &error.to_string(), true),
     }
     result
+}
+
+#[tauri::command]
+pub async fn cancel_streaming_command(session_id: String) -> Result<(), String> {
+    let streams = ACTIVE_STREAMS.lock().await;
+    let cancel = streams.get(&session_id).ok_or_else(|| {
+        "Command has not started or has already finished. Try again once it is running.".to_owned()
+    })?;
+    cancel
+        .send(true)
+        .map_err(|_| "Command has already finished.".to_owned())
 }
 
 async fn execute_once(
@@ -542,11 +551,7 @@ async fn execute_once_with_options(
     include_stderr: bool,
 ) -> Result<String> {
     let connection = get_or_create_connection(app, server).await?;
-    let control_path = {
-        let mut connection = connection.lock().await;
-        connection.last_used = Instant::now();
-        connection.control_path.clone()
-    };
+    let control_path = connection.control_path.clone();
 
     let mut command = Command::new("ssh");
     command
@@ -596,8 +601,13 @@ async fn execute_once_with_options(
     };
 
     if !output.status.success() {
-        let message = format!("ssh command failed: {}", combined.trim());
-        if is_connection_reuse_error(&message) {
+        let detail = if stderr.trim().is_empty() {
+            combined.trim()
+        } else {
+            stderr.trim()
+        };
+        let message = format!("ssh command failed ({}): {detail}", output.status);
+        if output.status.code() == Some(255) && is_connection_reuse_error(&stderr) {
             invalidate_connection(server, &control_path).await;
         }
         return Err(anyhow!(message));
@@ -611,13 +621,16 @@ async fn execute_streaming_once(
     server: &ServerConfig,
     remote_command: &str,
     session_id: &str,
+    cancelled: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let connection = get_or_create_connection(app, server).await?;
-    let control_path = {
-        let mut connection = connection.lock().await;
-        connection.last_used = Instant::now();
-        connection.control_path.clone()
+    let connection = tokio::select! {
+        result = get_or_create_connection(app, server) => result?,
+        _ = cancelled.changed() => bail!("SSH command cancelled"),
     };
+    if *cancelled.borrow() {
+        bail!("SSH command cancelled");
+    }
+    let control_path = connection.control_path.clone();
 
     let mut command = Command::new("ssh");
     command
@@ -656,87 +669,22 @@ async fn execute_streaming_once(
         .arg(remote_command);
 
     let mut child = command.spawn().context("failed to execute ssh")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("failed to capture ssh stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("failed to capture ssh stderr")?;
-    let stdout_task = tokio::spawn(stream_command_output(
-        app.clone(),
-        server.clone(),
-        session_id.to_string(),
-        stdout,
-    ));
-    let stderr_task = tokio::spawn(stream_command_output_collect(
-        app.clone(),
-        server.clone(),
-        session_id.to_string(),
-        stderr,
-    ));
-
-    let status = child.wait().await.context("failed to wait for ssh")?;
-    stdout_task
-        .await
-        .context("ssh stdout stream task failed")??;
-    let stderr_output = stderr_task
-        .await
-        .context("ssh stderr stream task failed")??;
-
-    if !status.success() {
-        let message = format!("ssh command failed with status {status}: {stderr_output}");
-        if is_connection_reuse_error(&message) {
+    let output =
+        lifecycle::pump_child_output(&mut child, cancelled.clone(), STREAMING_TIMEOUT, |chunk| {
+            emit_command_output(app, server, session_id, chunk, false)
+        })
+        .await?;
+    if !output.status.success() {
+        if output.status.code() == Some(255) && is_connection_reuse_error(&output.stderr) {
             invalidate_connection(server, &control_path).await;
         }
-        bail!("{message}");
-    }
-
-    Ok(())
-}
-
-async fn stream_command_output<R>(
-    app: AppHandle,
-    server: ServerConfig,
-    session_id: String,
-    stream: R,
-) -> Result<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let mut lines = BufReader::new(stream).lines();
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .context("failed to read ssh output")?
-    {
-        emit_command_output(&app, &server, &session_id, &line, false);
+        bail!(
+            "ssh command failed with status {}: {}",
+            output.status,
+            output.stderr
+        );
     }
     Ok(())
-}
-
-async fn stream_command_output_collect<R>(
-    app: AppHandle,
-    server: ServerConfig,
-    session_id: String,
-    stream: R,
-) -> Result<String>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let mut collected = String::new();
-    let mut lines = BufReader::new(stream).lines();
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .context("failed to read ssh output")?
-    {
-        emit_command_output(&app, &server, &session_id, &line, false);
-        collected.push_str(&line);
-        collected.push('\n');
-    }
-    Ok(collected)
 }
 
 fn emit_command_output(
@@ -753,6 +701,7 @@ fn emit_command_output(
             server_id: server.id.clone(),
             line: line.to_string(),
             done,
+            chunk: !done,
         },
     );
 }
@@ -792,11 +741,7 @@ async fn download_file_once(
     .with_context(|| format!("failed to write sftp batch {}", batch_path.path().display()))?;
 
     let connection = get_or_create_connection(app, server).await?;
-    let control_path = {
-        let mut connection = connection.lock().await;
-        connection.last_used = Instant::now();
-        connection.control_path.clone()
-    };
+    let control_path = connection.control_path.clone();
 
     let askpass = create_transfer_askpass(app, server).await?;
     let mut command = Command::new("sftp");
@@ -902,11 +847,7 @@ async fn upload_file_once(
     .with_context(|| format!("failed to write sftp batch {}", batch_path.path().display()))?;
 
     let connection = get_or_create_connection(app, server).await?;
-    let control_path = {
-        let mut connection = connection.lock().await;
-        connection.last_used = Instant::now();
-        connection.control_path.clone()
-    };
+    let control_path = connection.control_path.clone();
 
     let askpass = create_transfer_askpass(app, server).await?;
     let mut command = Command::new("sftp");
@@ -981,78 +922,45 @@ async fn upload_file_once(
 async fn get_or_create_connection(
     app: &AppHandle,
     server: &ServerConfig,
-) -> Result<Arc<Mutex<SshConnection>>> {
+) -> Result<Arc<SshConnection>> {
     let account = connection_pool_account(server);
-
-    // Phase 1: check existing connection WITHOUT holding the pool lock during I/O.
-    let existing = SSH_POOL.lock().await.get(&account).cloned();
-    if let Some(connection) = existing {
-        let (is_fresh, control_path) = {
-            let conn = connection.lock().await;
-            (
-                conn.last_used.elapsed() < Duration::from_secs(SSH_IDLE_TIMEOUT_SECS),
-                conn.control_path.clone(),
-            )
-        };
-        // is_connection_alive does I/O — must NOT hold pool lock here.
-        if is_fresh && is_connection_alive(server, &control_path).await {
-            return Ok(connection);
-        }
-        // Stale: remove from pool and clean up the old socket.
-        let removed = {
-            let mut pool = SSH_POOL.lock().await;
-            if pool.get(&account).map(|c| Arc::ptr_eq(c, &connection)).unwrap_or(false) {
-                pool.remove(&account)
-            } else {
-                None
-            }
-        };
-        if removed.is_some() {
-            close_master(server, &control_path).await;
-        }
-    }
-
-    // Phase 2: open a new master — I/O outside the pool lock.
-    let control_path = ssh_control_path()?;
-    open_master(app, server, &control_path).await?;
-    let connection = Arc::new(Mutex::new(SshConnection {
-        control_path,
-        last_used: Instant::now(),
-    }));
-    SSH_POOL.lock().await.insert(account, Arc::clone(&connection));
-    Ok(connection)
+    SSH_POOL
+        .get_or_try_init(
+            &account,
+            Duration::from_secs(2),
+            |connection| async move { is_connection_alive(server, &connection.control_path).await },
+            || async {
+                let control_path = ssh_control_path()?;
+                let master = match open_master(app, server, &control_path).await {
+                    Ok(master) => master,
+                    Err(error) => {
+                        let _ = fs::remove_file(&control_path);
+                        return Err(error);
+                    }
+                };
+                Ok(Arc::new(SshConnection {
+                    control_path,
+                    _master: master,
+                }))
+            },
+        )
+        .await
+        .map_err(|error| anyhow::Error::new(SshSetupError(error.to_string())))
 }
 
 pub async fn close_server_connections(server: &ServerConfig) {
-    let account = connection_pool_account(server);
-    let connection = SSH_POOL.lock().await.remove(&account);
-    if let Some(connection) = connection {
-        let control_path = connection.lock().await.control_path.clone();
-        close_master(server, &control_path).await;
-    }
+    SSH_POOL
+        .invalidate_if(&connection_pool_account(server), |_| true)
+        .await;
 }
 
 async fn invalidate_connection(server: &ServerConfig, control_path: &Path) {
-    let account = connection_pool_account(server);
-    let connection = {
-        let mut pool = SSH_POOL.lock().await;
-        let matches = if let Some(connection) = pool.get(&account) {
-            connection.lock().await.control_path == control_path
-        } else {
-            false
-        };
-
-        if matches {
-            pool.remove(&account)
-        } else {
-            None
-        }
-    };
-
-    if connection.is_some() {
-        close_master(server, control_path).await;
-    }
-    let _ = fs::remove_file(control_path);
+    // Match the exact master: a delayed error cannot evict a newer connection.
+    SSH_POOL
+        .invalidate_if(&connection_pool_account(server), |connection| {
+            connection.control_path == control_path
+        })
+        .await;
 }
 
 fn ssh_socket_dir() -> PathBuf {
@@ -1072,7 +980,7 @@ fn connection_pool_account(server: &ServerConfig) -> String {
     }
 }
 
-async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path) -> Result<()> {
+async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path) -> Result<Child> {
     let target_secret = if server.ssh_key_path.is_some() {
         read_key_passphrase(app, server).await?
     } else {
@@ -1084,6 +992,7 @@ async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path
 
     let mut command = Command::new("ssh");
     command
+        .kill_on_drop(true)
         .arg("-M")
         .arg("-N")
         .arg("-p")
@@ -1094,8 +1003,6 @@ async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path
         .arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"))
         .arg("-o")
         .arg(format!("ControlPath={}", control_path.display()))
-        .arg("-o")
-        .arg(format!("ControlPersist={SSH_IDLE_TIMEOUT_SECS}"))
         .arg("-o")
         .arg("ExitOnForwardFailure=yes")
         .arg("-o")
@@ -1150,7 +1057,7 @@ async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path
                 };
                 return Err(anyhow!("ssh master connection failed: {}", stderr.trim()));
             }
-            Some(_) => break, // exited with 0 — shouldn't happen for -N but treat as ok
+            Some(status) => bail!("ssh master exited before connection was ready: {status}"),
             None => {}
         }
 
@@ -1166,13 +1073,14 @@ async fn open_master(app: &AppHandle, server: &ServerConfig, control_path: &Path
         tokio::time::sleep(poll_interval).await;
     }
 
-    Ok(())
+    Ok(child)
 }
 
 async fn is_connection_alive(server: &ServerConfig, control_path: &Path) -> bool {
     let Ok(output) = timeout(Duration::from_secs(2), async {
         let mut command = Command::new("ssh");
         command
+            .kill_on_drop(true)
             .arg("-O")
             .arg("check")
             .arg("-p")
@@ -1193,23 +1101,6 @@ async fn is_connection_alive(server: &ServerConfig, control_path: &Path) -> bool
         .unwrap_or(false)
 }
 
-async fn close_master(server: &ServerConfig, control_path: &Path) {
-    let _ = timeout(Duration::from_secs(2), async {
-        let mut command = Command::new("ssh");
-        command
-            .arg("-O")
-            .arg("exit")
-            .arg("-p")
-            .arg(server.ssh_port.to_string())
-            .arg("-o")
-            .arg(format!("ControlPath={}", control_path.display()));
-        apply_bastion_proxy(&mut command, server);
-        command.arg(format!("{}@{}", server.ssh_user, server.host));
-        command.output().await
-    })
-    .await;
-}
-
 async fn retry_ssh_operation<F, Fut, T>(mut operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -1221,12 +1112,14 @@ where
     for attempt in 0..SSH_RETRY_ATTEMPTS {
         match operation().await {
             Ok(value) => return Ok(value),
-            Err(error) if is_auth_error(&error) => {
+            Err(error)
+                if error.downcast_ref::<SshSetupError>().is_some() && is_auth_error(&error) =>
+            {
                 return Err(anyhow!(
                     "SSH authentication failed. Check password in Keychain → Settings."
                 ));
             }
-            Err(error) if attempt + 1 < SSH_RETRY_ATTEMPTS => {
+            Err(error) if attempt + 1 < SSH_RETRY_ATTEMPTS && is_safe_retry(&error) => {
                 last_error = Some(error);
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(4));
@@ -1236,6 +1129,36 @@ where
     }
 
     Err(last_error.unwrap_or_else(|| anyhow!("ssh operation failed")))
+}
+
+#[derive(Debug)]
+struct SshSetupError(String);
+impl std::fmt::Display for SshSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SshSetupError {}
+
+// Only failures before dispatch are safe to replay: exit 255, timeouts and
+// broken pipes after dispatch cannot establish whether a remote side effect ran.
+fn is_safe_retry(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<SshSetupError>()
+        .map(|error| {
+            let text = error.0.to_ascii_lowercase();
+            [
+                "connection refused",
+                "connection reset",
+                "connection timed out",
+                "connection closed",
+                "network is unreachable",
+                "no route to host",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle))
+        })
+        .unwrap_or(false)
 }
 
 fn is_auth_error(error: &anyhow::Error) -> bool {
@@ -1398,9 +1321,74 @@ fn bastion_user(server: &ServerConfig) -> &str {
 fn sftp_quote(path: &str) -> String {
     // sftp batch mode splits on newlines regardless of quoting, so strip them.
     let sanitized = path.replace(['\n', '\r'], "");
-    format!("\"{}\"", sanitized.replace('\\', "\\\\").replace('"', "\\\""))
+    format!(
+        "\"{}\"",
+        sanitized.replace('\\', "\\\\").replace('"', "\\\"")
+    )
 }
 
 fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn deterministic_remote_failure_is_not_repeated() {
+        let attempts = AtomicUsize::new(0);
+        let result: Result<()> = retry_ssh_operation(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { bail!("ssh command failed: install script exited with status 2") }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retries_only_transport_failures_known_to_precede_dispatch() {
+        let attempts = AtomicUsize::new(0);
+        retry_ssh_operation(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(anyhow::Error::new(SshSetupError(
+                        "connection refused".into(),
+                    )))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let attempts = AtomicUsize::new(0);
+        let result: Result<()> = retry_ssh_operation(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { bail!("ssh command failed: connection reset") }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_unknown_stream_does_not_claim_it_was_stopped() {
+        assert!(cancel_streaming_command(Uuid::new_v4().to_string())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_permission_failure_keeps_its_diagnostic() {
+        let result: Result<()> = retry_ssh_operation(|| async {
+            bail!("ssh command failed: /etc/example: Permission denied")
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("/etc/example"));
+    }
 }

@@ -1,9 +1,10 @@
+use crate::ssh::lifecycle::ResourceCache;
 use crate::{config, config::ServerConfig, keychain, ssh};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose, Engine as _};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use directories::UserDirs;
-use futures::future::join_all;
+use futures::{stream, StreamExt};
 use reqwest::{header::HOST, Client, Method, RequestBuilder, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,12 +13,11 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::LazyLock,
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
 use tauri::{self, AppHandle};
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const KEYCHAIN_SERVICE: &str = "nodenet.3x-ui";
@@ -35,11 +35,11 @@ const XUI_BIN_CONFIG_PATH: &str = "/usr/local/x-ui/bin/config.json";
 const SESSION_TTL: Duration = Duration::from_secs(25 * 60);
 const PANEL_TUNNEL_TTL: Duration = Duration::from_secs(30 * 60);
 
-type SessionCache = Mutex<HashMap<String, (PanelSession, Instant)>>;
-type PanelTunnelCache = Mutex<HashMap<String, CachedPanelTunnel>>;
+type SessionCache = ResourceCache<PanelSession>;
+type PanelTunnelCache = ResourceCache<Arc<ssh::SshTunnel>>;
 
-static SESSION_CACHE: LazyLock<SessionCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static PANEL_TUNNELS: LazyLock<PanelTunnelCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SESSION_CACHE: LazyLock<SessionCache> = LazyLock::new(ResourceCache::default);
+static PANEL_TUNNELS: LazyLock<PanelTunnelCache> = LazyLock::new(ResourceCache::default);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,12 +58,9 @@ pub struct PanelSession {
     tunnel_key: Option<String>,
     host_header: Option<String>,
     uses_bastion: bool,
-}
-
-#[derive(Debug)]
-struct CachedPanelTunnel {
-    tunnel: ssh::SshTunnel,
-    last_used: Instant,
+    generation: Uuid,
+    // Keep the transport alive while an in-flight request or cached session uses it.
+    tunnel: Option<Arc<ssh::SshTunnel>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -194,20 +191,31 @@ pub async fn read_saved_credentials(
 }
 
 pub async fn clear_server_cache(server: &ServerConfig) {
-    let session_key = session_cache_key(server);
-    SESSION_CACHE.lock().await.remove(&session_key);
-
+    SESSION_CACHE
+        .invalidate_if(&session_cache_key(server), |_| true)
+        .await;
     let tunnel_prefix = format!("{}|", server.id);
     PANEL_TUNNELS
-        .lock()
-        .await
-        .retain(|key, _| !key.starts_with(&tunnel_prefix));
+        .invalidate_matching_keys(|key| key.starts_with(&tunnel_prefix))
+        .await;
 }
 
 pub async fn get_inbounds(app: &AppHandle, server: &ServerConfig) -> Result<Vec<ThreeXInbound>> {
     let mut session = PanelSession::for_server(app, server).await?;
     let raw = get_raw_inbounds(&mut session).await?;
     Ok(raw.iter().map(map_inbound).collect())
+}
+
+pub async fn get_inbounds_with_clients(
+    app: &AppHandle,
+    server: &ServerConfig,
+) -> Result<Vec<(ThreeXInbound, Vec<ThreeXClient>)>> {
+    let mut session = PanelSession::for_server(app, server).await?;
+    Ok(get_raw_inbounds(&mut session)
+        .await?
+        .iter()
+        .map(|raw| (map_inbound(raw), map_clients(raw)))
+        .collect())
 }
 
 /// Certificate files the panel's inbounds actually point Xray at (from each
@@ -300,7 +308,11 @@ async fn save_xray_config_with_session(session: &mut PanelSession, config: &Valu
     match session.post_form_action(XRAY_UPDATE_API, &form).await {
         Ok(()) => Ok(()),
         // 3x-ui < v3 served the Xray update API at /panel/xray/update instead of /panel/api/xray/update.
-        Err(_) => session.post_form_action(XRAY_UPDATE_API_LEGACY, &form).await,
+        Err(_) => {
+            session
+                .post_form_action(XRAY_UPDATE_API_LEGACY, &form)
+                .await
+        }
     }
 }
 
@@ -558,12 +570,12 @@ pub async fn reset_all_expired_clients(
         .collect::<Vec<_>>();
     let total = expired.len();
 
-    let futures = expired
-        .iter()
-        .map(|client| reset_client_traffic(app, server, inbound_id, client.id.clone()));
-    for result in join_all(futures).await {
-        result?;
-    }
+    let session = PanelSession::for_server(app, server).await?;
+    run_bounded_actions(expired, |client| {
+        let mut session = session.clone();
+        async move { reset_client_email(&mut session, inbound_id, &client.email).await }
+    })
+    .await?;
 
     Ok(total)
 }
@@ -580,12 +592,10 @@ pub async fn delete_all_disabled_clients(
         .collect::<Vec<_>>();
     let total = disabled.len();
 
-    let futures = disabled
-        .iter()
-        .map(|client| delete_client(app, server, inbound_id, client.id.clone()));
-    for result in join_all(futures).await {
-        result?;
-    }
+    run_bounded_actions(disabled, |client| {
+        delete_client(app, server, inbound_id, client.id)
+    })
+    .await?;
 
     Ok(total)
 }
@@ -601,16 +611,44 @@ pub async fn reset_client_traffic(
     let client = find_client_value(&inbound, &client_id)?;
     let email = string_field(&client, "email").context("client email is missing")?;
 
+    reset_client_email(&mut session, inbound_id, &email).await
+}
+
+async fn reset_client_email(
+    session: &mut PanelSession,
+    inbound_id: i64,
+    email: &str,
+) -> Result<()> {
+    if email.is_empty() {
+        bail!("client email is missing");
+    }
     session
         .post_action(
             &format!(
-                "{INBOUNDS_API}/{}/resetClientTraffic/{}",
-                inbound_id,
-                encode_component(&email)
+                "{INBOUNDS_API}/{inbound_id}/resetClientTraffic/{}",
+                encode_component(email)
             ),
             None,
         )
         .await
+}
+
+async fn run_bounded_actions<T, F, Fut>(items: Vec<T>, operation: F) -> Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    // Complete submitted actions before returning errors; dropping in-flight
+    // mutations on the first failure would leave their outcome unknown.
+    let results: Vec<_> = stream::iter(items)
+        .map(operation)
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for result in results {
+        result?;
+    }
+    Ok(())
 }
 
 pub async fn extend_client(
@@ -796,6 +834,7 @@ struct PanelTransport {
     tunnel_key: Option<String>,
     host_header: Option<String>,
     uses_bastion: bool,
+    tunnel: Option<Arc<ssh::SshTunnel>>,
 }
 
 async fn login_for_server(
@@ -821,7 +860,8 @@ async fn login_for_server(
     {
         Ok(csrf_token) => csrf_token,
         Err(error) => {
-            invalidate_panel_tunnel(transport.tunnel_key.as_deref()).await;
+            invalidate_panel_tunnel(transport.tunnel_key.as_deref(), transport.tunnel.as_ref())
+                .await;
             return Err(error);
         }
     };
@@ -835,6 +875,8 @@ async fn login_for_server(
         tunnel_key: transport.tunnel_key,
         host_header: transport.host_header,
         uses_bastion: transport.uses_bastion,
+        generation: Uuid::new_v4(),
+        tunnel: transport.tunnel,
     })
 }
 
@@ -852,6 +894,7 @@ async fn build_panel_transport(
 
     let mut request_base_url = base_url.clone();
     let mut tunnel_key = None;
+    let mut tunnel_lease = None;
     let mut host_header = None;
     let uses_bastion = ssh::has_bastion(server);
     if uses_bastion {
@@ -863,10 +906,12 @@ async fn build_panel_transport(
             .port_or_known_default()
             .context("panelUrl must include a port or http/https scheme")?;
         let key = panel_tunnel_key(server, &base_url, &host, port);
-        let local_port = get_or_open_panel_tunnel(app, server, &key, &host, port)
+        let tunnel = get_or_open_panel_tunnel(app, server, &key, &host, port)
             .await
             .with_context(|| format!("Cannot reach 3x-ui panel through bastion ({host}:{port})"))?;
 
+        let local_port = tunnel.local_port();
+        tunnel_lease = Some(tunnel);
         if parsed.scheme() == "http" || !server.ssl_verify {
             request_base_url = local_tunnel_url(&parsed, local_port)?;
             host_header = Some(host_header_value(&parsed, &host, port));
@@ -898,6 +943,7 @@ async fn build_panel_transport(
         tunnel_key,
         host_header,
         uses_bastion,
+        tunnel: tunnel_lease,
     })
 }
 
@@ -907,84 +953,57 @@ async fn get_or_open_panel_tunnel(
     key: &str,
     target_host: &str,
     target_port: u16,
-) -> Result<u16> {
-    let mut tunnels = PANEL_TUNNELS.lock().await;
-    cleanup_stale_panel_tunnels(&mut tunnels);
-
-    if let Some(cached) = tunnels.get_mut(key) {
-        cached.last_used = Instant::now();
-        return Ok(cached.tunnel.local_port());
-    }
-
-    let tunnel = ssh::open_bastion_tunnel(app, server, target_host, target_port)
+) -> Result<Arc<ssh::SshTunnel>> {
+    PANEL_TUNNELS
+        .get_or_try_init(
+            key,
+            PANEL_TUNNEL_TTL,
+            |_| async { false },
+            || async {
+                Ok(Arc::new(
+                    ssh::open_bastion_tunnel(app, server, target_host, target_port)
+                        .await
+                        .context("Bastion tunnel failed")?,
+                ))
+            },
+        )
         .await
-        .context("Bastion tunnel failed")?;
-    let local_port = tunnel.local_port();
-    tunnels.insert(
-        key.to_string(),
-        CachedPanelTunnel {
-            tunnel,
-            last_used: Instant::now(),
-        },
-    );
-    Ok(local_port)
-}
-
-fn cleanup_stale_panel_tunnels(tunnels: &mut HashMap<String, CachedPanelTunnel>) {
-    let now = Instant::now();
-    tunnels.retain(|_, tunnel| now.duration_since(tunnel.last_used) < PANEL_TUNNEL_TTL);
 }
 
 pub fn start_panel_tunnel_reaper() {
     tauri::async_runtime::spawn(async {
         loop {
             tokio::time::sleep(PANEL_TUNNEL_TTL / 2).await;
-            let mut tunnels = PANEL_TUNNELS.lock().await;
-            cleanup_stale_panel_tunnels(&mut tunnels);
+            SESSION_CACHE.reap_idle(SESSION_TTL, |_| false).await;
+            PANEL_TUNNELS
+                .reap_idle(PANEL_TUNNEL_TTL, |tunnel| Arc::strong_count(tunnel) > 1)
+                .await;
         }
     });
 }
 
-async fn touch_panel_tunnel(key: Option<&str>) -> bool {
-    let Some(key) = key else {
-        return true;
-    };
-    let mut tunnels = PANEL_TUNNELS.lock().await;
-    cleanup_stale_panel_tunnels(&mut tunnels);
-    if let Some(tunnel) = tunnels.get_mut(key) {
-        tunnel.last_used = Instant::now();
-        true
-    } else {
-        false
-    }
-}
-
-async fn invalidate_panel_tunnel(key: Option<&str>) {
-    if let Some(key) = key {
-        PANEL_TUNNELS.lock().await.remove(key);
+async fn invalidate_panel_tunnel(key: Option<&str>, tunnel: Option<&Arc<ssh::SshTunnel>>) {
+    if let (Some(key), Some(tunnel)) = (key, tunnel) {
+        PANEL_TUNNELS
+            .invalidate_if(key, |cached| Arc::ptr_eq(cached, tunnel))
+            .await;
     }
 }
 
 impl PanelSession {
     async fn for_server(app: &AppHandle, server: &ServerConfig) -> Result<Self> {
         let cache_key = session_cache_key(server);
-        let cached = { SESSION_CACHE.lock().await.get(&cache_key).cloned() };
-        if let Some((session, cached_at)) = cached {
-            if cached_at.elapsed() < SESSION_TTL
-                && touch_panel_tunnel(session.tunnel_key.as_deref()).await
-            {
-                return Ok(session);
-            }
-            SESSION_CACHE.lock().await.remove(&cache_key);
-        }
-
-        let credentials = read_credentials(app, server).await?;
-        let session = login_for_server(app, server, credentials, cache_key.clone()).await?;
         SESSION_CACHE
-            .lock()
+            .get_or_try_init(
+                &cache_key,
+                SESSION_TTL,
+                |_| async { false },
+                || async {
+                    let credentials = read_credentials(app, server).await?;
+                    login_for_server(app, server, credentials, cache_key.clone()).await
+                },
+            )
             .await
-            .insert(cache_key, (session.clone(), Instant::now()));
-        Ok(session)
     }
 
     async fn relogin(&mut self) -> Result<()> {
@@ -996,34 +1015,42 @@ impl PanelSession {
             self.uses_bastion,
         )
         .await?;
+        self.generation = Uuid::new_v4();
         Ok(())
     }
 
-    async fn refresh_cache(&self) {
-        if let Some(cache_key) = &self.cache_key {
-            SESSION_CACHE
-                .lock()
-                .await
-                .insert(cache_key.clone(), (self.clone(), Instant::now()));
-        }
-    }
-
     async fn relogin_and_refresh(&mut self) -> Result<()> {
-        self.invalidate_cache().await;
-        self.relogin().await?;
-        self.refresh_cache().await;
+        let Some(cache_key) = self.cache_key.clone() else {
+            return self.relogin().await;
+        };
+        let generation = self.generation;
+        let previous = self.clone();
+        *self = SESSION_CACHE
+            .get_or_try_init(
+                &cache_key,
+                Duration::ZERO,
+                |cached| async move { cached.generation != generation },
+                || async move {
+                    let mut next = previous;
+                    next.relogin().await?;
+                    Ok(next)
+                },
+            )
+            .await?;
         Ok(())
     }
 
     async fn invalidate_cache(&self) {
         if let Some(cache_key) = &self.cache_key {
-            SESSION_CACHE.lock().await.remove(cache_key);
+            SESSION_CACHE
+                .invalidate_if(cache_key, |cached| cached.generation == self.generation)
+                .await;
         }
     }
 
     async fn invalidate_transport(&self) {
         self.invalidate_cache().await;
-        invalidate_panel_tunnel(self.tunnel_key.as_deref()).await;
+        invalidate_panel_tunnel(self.tunnel_key.as_deref(), self.tunnel.as_ref()).await;
     }
 
     async fn get_obj<T>(&mut self, path: &str) -> Result<T>
@@ -1836,12 +1863,10 @@ fn normalize_panel_url(url: &str) -> Result<String> {
 
 fn panel_base_path(path: &str) -> String {
     // Match "/panel" only as a path component: at end or followed by "/".
-    let index = path
-        .find("/panel/")
-        .or_else(|| {
-            path.rfind("/panel")
-                .filter(|&i| i + "/panel".len() == path.len())
-        });
+    let index = path.find("/panel/").or_else(|| {
+        path.rfind("/panel")
+            .filter(|&i| i + "/panel".len() == path.len())
+    });
 
     let Some(index) = index else {
         return path.trim_end_matches('/').to_string();
@@ -2029,6 +2054,41 @@ fn encode_component(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bulk_actions_bound_parallelism_and_finish_all_submitted_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let result = run_bounded_actions((0..20).collect(), |index| {
+            let active = &active;
+            let peak = &peak;
+            let finished = &finished;
+            async move {
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                finished.fetch_add(1, Ordering::SeqCst);
+                if index == 1 {
+                    bail!("synthetic failure");
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(finished.load(Ordering::SeqCst), 20);
+        assert!(
+            peak.load(Ordering::SeqCst) <= 4,
+            "fan-out exceeded four requests"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) > 1,
+            "independent requests should overlap"
+        );
+    }
 
     #[test]
     fn panel_base_path_strips_panel_routes() {
